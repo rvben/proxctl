@@ -406,7 +406,13 @@ impl State {
                 if !params.contains_key("type") || !params.contains_key("action") {
                     return Some(Err("type and action are required".into()));
                 }
-                rules.insert(0, params);
+                // Like the server: a new rule goes on top whatever `pos` says,
+                // and is disabled unless the request enables it.
+                let mut rule = params;
+                rule.remove("pos");
+                rule.remove("digest");
+                rule.entry("enable").or_insert(json!("0"));
+                rules.insert(0, rule);
                 Value::Null
             }
             ("PUT", [pos]) => {

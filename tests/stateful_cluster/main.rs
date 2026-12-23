@@ -305,9 +305,11 @@ async fn apply_firewall_rules_by_exact_comment_and_scope() {
 
     cluster.ok(&["apply", "-f", &manifests]);
 
-    let web = json!({"type": "in", "action": "ACCEPT", "comment": "web", "dport": "443"});
+    let web =
+        json!({"type": "in", "action": "ACCEPT", "comment": "web", "dport": "443", "enable": "0"});
     assert_eq!(cluster.rules("cluster/firewall/rules"), json!([web, admin]));
-    let ssh = json!({"type": "in", "action": "DROP", "comment": "ssh", "dport": "22"});
+    let ssh =
+        json!({"type": "in", "action": "DROP", "comment": "ssh", "dport": "22", "enable": "0"});
     assert_eq!(
         cluster.rules("nodes/pve2/lxc/200/firewall/rules"),
         json!([ssh])
@@ -526,7 +528,7 @@ async fn guest_commands_go_where_the_guest_is_when_another_node_is_default() {
 
     assert_eq!(cluster.guest(100).status, "running");
     assert_eq!(cluster.guest(101).status, "running");
-    let ssh = json!({"type": "in", "action": "ACCEPT", "comment": "ssh"});
+    let ssh = json!({"type": "in", "action": "ACCEPT", "comment": "ssh", "enable": "0"});
     assert_eq!(
         cluster.rules("nodes/pve2/qemu/100/firewall/rules"),
         json!([ssh])
@@ -551,7 +553,7 @@ async fn apply_finds_a_guest_it_created_earlier_in_the_same_run() {
     for (list, action) in [("qemu/500", "ACCEPT"), ("lxc/501", "DROP")] {
         assert_eq!(
             cluster.rules(&format!("nodes/pve2/{list}/firewall/rules")),
-            json!([{"type": "in", "action": action, "comment": "ssh"}])
+            json!([{"type": "in", "action": action, "comment": "ssh", "enable": "0"}])
         );
     }
 }
@@ -589,7 +591,7 @@ async fn a_narrower_rule_does_not_stand_in_for_a_rule_without_a_comment() {
 
     cluster.ok(&["apply", "-f", &all]);
 
-    let every_port = json!({"type": "in", "action": "ACCEPT"});
+    let every_port = json!({"type": "in", "action": "ACCEPT", "enable": "0"});
     assert_eq!(
         cluster.rules("cluster/firewall/rules"),
         json!([every_port, ssh])
@@ -617,4 +619,71 @@ async fn an_exported_address_rule_can_be_restored() {
         let listed = cluster.rules("cluster/firewall/rules");
         assert_eq!(listed[0]["source"], "192.0.2.0/24");
     }
+}
+
+/// An enabled inbound rule carrying the `web` comment.
+fn web_rule(port: &str) -> Value {
+    json!({"type": "in", "action": "ACCEPT", "comment": "web", "proto": "tcp",
+           "dport": port, "enable": "1"})
+}
+
+fn manifests(cluster: &Cluster, name: &str, rules: &[Value]) -> String {
+    let docs: Vec<String> = rules
+        .iter()
+        .map(|rule| {
+            format!(
+                "{}\n",
+                json!({"kind": "firewall-rule", "scope": "cluster", "config": rule})
+            )
+        })
+        .collect();
+    cluster.file(name, &docs.join("---\n"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_sharing_a_comment_are_all_restored() {
+    let cluster = Cluster::start().await;
+    let rules = [web_rule("80"), web_rule("443")];
+    cluster.seed_rules("cluster/firewall/rules", json!(rules));
+    let exported = cluster.file(
+        "rules.yaml",
+        &cluster.ok(&["export", "firewall", "cluster"]),
+    );
+    cluster.seed_rules("cluster/firewall/rules", json!([]));
+
+    cluster.ok(&["apply", "-f", &exported]);
+
+    let listed = cluster.rules("cluster/firewall/rules");
+    let listed = listed.as_array().expect("rule list");
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(rules.iter().all(|r| listed.contains(r)), "{listed:?}");
+    let writes = cluster.writes();
+    cluster.ok(&["apply", "-f", &exported]);
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identical_entries_are_separate_rules() {
+    let cluster = Cluster::start().await;
+    let file = manifests(&cluster, "twice.yaml", &[web_rule("80"), web_rule("80")]);
+
+    cluster.ok(&["apply", "-f", &file]);
+
+    let both = json!([web_rule("80"), web_rule("80")]);
+    assert_eq!(cluster.rules("cluster/firewall/rules"), both);
+    let writes = cluster.writes();
+    cluster.ok(&["apply", "-f", &file]);
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_comment_does_not_say_which_rule_to_update() {
+    let cluster = Cluster::start().await;
+    cluster.seed_rules("cluster/firewall/rules", json!([web_rule("22")]));
+    let file = manifests(&cluster, "web.yaml", &[web_rule("80"), web_rule("443")]);
+
+    let stderr = cluster.fails(&["-o", "text", "apply", "-f", &file]);
+
+    assert!(stderr.contains("comment 'web'"), "{stderr}");
+    assert_eq!(cluster.writes(), Vec::<String>::new());
 }

@@ -4,7 +4,7 @@ use crate::api::Error;
 use crate::api::client::ProxmoxClient;
 
 use super::manifest::{FirewallScope, Manifest, yaml_value_to_string};
-use super::reconciler::{ApplyResult, ConfigChange, ReconcileAction, Reconciler, ResourceState};
+use super::reconciler::{ConfigChange, ReconcileAction, ResourceState};
 
 pub struct FirewallReconciler;
 
@@ -109,66 +109,20 @@ fn rule_config(rule: &serde_json::Value) -> HashMap<String, String> {
         .collect()
 }
 
-impl Reconciler for FirewallReconciler {
-    async fn get_current(
-        &self,
+impl FirewallReconciler {
+    /// Fetch the rule list a manifest writes to, and its API path.
+    pub async fn list(
         client: &ProxmoxClient,
         manifest: &Manifest,
         global_node: Option<&str>,
-    ) -> Result<Option<ResourceState>, Error> {
+    ) -> Result<(String, Vec<serde_json::Value>), Error> {
         let node = Self::resolve_node_for_scope(client, manifest, global_node).await?;
         let path = Self::rules_path(manifest, node.as_deref())?;
-        let rules: Vec<serde_json::Value> = client.get(&path).await?;
-
-        // A rule that is already there as written needs no key to match it.
-        let mut desired = desired_config(manifest);
-        desired.retain(|k, _| !matches!(k.as_str(), "pos" | "digest"));
-        if let Some(rule) = rules.iter().find(|r| rule_config(r) == desired) {
-            return Ok(Some(ResourceState {
-                vmid: None,
-                node,
-                power_state: None,
-                config: rule_config(rule),
-                position: rule_position(rule),
-            }));
-        }
-
-        // Otherwise the comment is the key; without one there is nothing to update.
-        let comment = match desired.get("comment") {
-            Some(c) if !c.is_empty() => c,
-            _ => return Ok(None),
-        };
-
-        let matches: Vec<(u32, &serde_json::Value)> = rules
-            .iter()
-            .filter(|r| r.get("comment").and_then(|v| v.as_str()) == Some(comment))
-            .filter_map(|r| Some((rule_position(r)?, r)))
-            .collect();
-
-        match matches.len() {
-            0 => Ok(None),
-            1 => {
-                let (pos, rule) = &matches[0];
-                Ok(Some(ResourceState {
-                    vmid: None,
-                    node,
-                    power_state: None,
-                    config: rule_config(rule),
-                    position: Some(*pos),
-                }))
-            }
-            _ => {
-                let positions: Vec<String> = matches.iter().map(|(p, _)| p.to_string()).collect();
-                Err(Error::Config(format!(
-                    "multiple firewall rules with comment '{}' at positions: {}. Deduplicate comments manually.",
-                    comment,
-                    positions.join(", ")
-                )))
-            }
-        }
+        let rules = client.get(&path).await?;
+        Ok((path, rules))
     }
 
-    fn diff(&self, current: Option<&ResourceState>, desired: &Manifest) -> ReconcileAction {
+    pub fn diff(&self, current: Option<&ResourceState>, desired: &Manifest) -> ReconcileAction {
         let Some(current) = current else {
             return ReconcileAction::Create {
                 params: desired_config(desired),
@@ -204,63 +158,120 @@ impl Reconciler for FirewallReconciler {
         }
     }
 
-    async fn apply(
-        &self,
+    /// Add a rule. The server puts it on top of the list, whatever `pos` says.
+    pub async fn create(
         client: &ProxmoxClient,
-        action: &ReconcileAction,
+        path: &str,
+        params: &HashMap<String, String>,
+    ) -> Result<(), Error> {
+        let params: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let _: serde_json::Value = client.post(path, &params).await?;
+        Ok(())
+    }
+
+    /// Change the rule at `pos` in place.
+    pub async fn update(
+        client: &ProxmoxClient,
+        path: &str,
+        pos: u32,
         manifest: &Manifest,
-        global_node: Option<&str>,
-    ) -> Result<ApplyResult, Error> {
-        let node = Self::resolve_node_for_scope(client, manifest, global_node).await?;
+    ) -> Result<(), Error> {
+        let params: Vec<(String, String)> = desired_config(manifest).into_iter().collect();
+        let params: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let _: serde_json::Value = client.put(&format!("{path}/{pos}"), &params).await?;
+        Ok(())
+    }
+}
 
-        match action {
-            ReconcileAction::NoOp => Ok(ApplyResult {
+/// Decide which listed rule each manifest of one list stands for. A rule stands
+/// for one manifest at most, so two identical entries mean two rules. `None`
+/// means the manifest's rule has to be created.
+pub fn match_rules(
+    manifests: &[&Manifest],
+    rules: &[serde_json::Value],
+) -> Vec<Result<Option<ResourceState>, Error>> {
+    let desired: Vec<HashMap<String, String>> = manifests
+        .iter()
+        .map(|manifest| {
+            let mut config = desired_config(manifest);
+            config.retain(|k, _| !matches!(k.as_str(), "pos" | "digest"));
+            config
+        })
+        .collect();
+
+    // Rules that are already there as written need no key to match them. They
+    // are taken first, so that no other entry can claim them.
+    let mut claimed = vec![false; rules.len()];
+    let identical: Vec<Option<usize>> = desired
+        .iter()
+        .map(|desired| {
+            let index =
+                (0..rules.len()).find(|&i| !claimed[i] && rule_config(&rules[i]) == *desired)?;
+            claimed[index] = true;
+            Some(index)
+        })
+        .collect();
+
+    desired
+        .iter()
+        .zip(identical)
+        .map(|(entry, identical)| {
+            let index = match identical {
+                Some(index) => Some(index),
+                None => rule_with_comment(entry, &desired, rules, &claimed)?,
+            };
+            Ok(index.map(|index| ResourceState {
                 vmid: None,
-                message: "up to date".to_string(),
-            }),
-            ReconcileAction::Create { params } => {
-                let path = Self::rules_path(manifest, node.as_deref())?;
-                let param_list: Vec<(String, String)> =
-                    params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                let param_refs: Vec<(&str, &str)> = param_list
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let _: serde_json::Value = client.post(&path, &param_refs).await?;
-                let comment = manifest
-                    .config
-                    .get("comment")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("(no comment)");
-                Ok(ApplyResult {
-                    vmid: None,
-                    message: format!("created rule: {comment}"),
-                })
-            }
-            ReconcileAction::Update { changes } => {
-                let current = self.get_current(client, manifest, global_node).await?;
-                let pos = current.as_ref().and_then(|c| c.position).ok_or_else(|| {
-                    Error::Other("cannot update rule: position unknown".to_string())
-                })?;
+                node: None,
+                power_state: None,
+                config: rule_config(&rules[index]),
+                position: rule_position(&rules[index]),
+            }))
+        })
+        .collect()
+}
 
-                let path = format!("{}/{pos}", Self::rules_path(manifest, node.as_deref())?);
+/// The rule a changed entry replaces. Its comment is the key, which works only
+/// while one entry and one rule carry it; without a comment there is nothing to
+/// update.
+fn rule_with_comment(
+    entry: &HashMap<String, String>,
+    entries: &[HashMap<String, String>],
+    rules: &[serde_json::Value],
+    claimed: &[bool],
+) -> Result<Option<usize>, Error> {
+    let Some(comment) = entry.get("comment").filter(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let matches: Vec<usize> = (0..rules.len())
+        .filter(|&i| rules[i].get("comment").and_then(|v| v.as_str()) == Some(comment))
+        .collect();
+    if matches.iter().all(|&i| claimed[i]) {
+        return Ok(None);
+    }
 
-                let params: Vec<(String, String)> = desired_config(manifest).into_iter().collect();
-                let param_refs: Vec<(&str, &str)> = params
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                let _: serde_json::Value = client.put(&path, &param_refs).await?;
-
-                Ok(ApplyResult {
-                    vmid: None,
-                    message: format!("updated ({} changes)", changes.len()),
-                })
-            }
-            _ => Ok(ApplyResult {
-                vmid: None,
-                message: "unsupported action for firewall rule".to_string(),
-            }),
+    let sharing = entries
+        .iter()
+        .filter(|e| e.get("comment") == Some(comment))
+        .count();
+    match matches[..] {
+        [index] if sharing == 1 => Ok(Some(index)),
+        _ => {
+            let positions: Vec<String> = matches
+                .iter()
+                .filter_map(|&i| rule_position(&rules[i]))
+                .map(|p| p.to_string())
+                .collect();
+            Err(Error::Config(format!(
+                "cannot tell which rule with comment '{comment}' to update: {sharing} manifest entries and the rules at positions {} carry it. Give the rules distinct comments.",
+                positions.join(", ")
+            )))
         }
     }
 }

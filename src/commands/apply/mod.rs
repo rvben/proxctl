@@ -11,7 +11,8 @@ use crate::api::Error;
 use crate::api::client::ProxmoxClient;
 use crate::output::OutputConfig;
 
-use manifest::{SourcedManifest, load_manifests, validate_all};
+use firewall::{FirewallReconciler, match_rules};
+use manifest::{FirewallScope, SourcedManifest, load_manifests, validate_all};
 use reconciler::{AnyReconciler, Reconciler, reconciler_for_kind};
 
 #[derive(Args)]
@@ -41,15 +42,35 @@ pub async fn run(
     // Validate all manifests (fail fast)
     validate_all(&manifests)?;
 
-    // Process each manifest
-    let mut results: Vec<serde_json::Value> = Vec::new();
+    // Process each manifest; results are reported in manifest order.
+    let mut results = vec![serde_json::Value::Null; manifests.len()];
     let mut any_failed = false;
 
-    for sm in &manifests {
-        match process_manifest(client, &output, &cmd, sm, global_node).await {
-            Ok(result) => results.push(result),
+    for (index, sm) in manifests.iter().enumerate() {
+        let Some(reconciler) = reconciler_for_kind(&sm.manifest.kind) else {
+            // All manifests for one rule list are matched against it together,
+            // at the last of them, when everything before it exists.
+            let list = rule_list(sm);
+            if manifests[index + 1..].iter().any(|m| rule_list(m) == list) {
+                continue;
+            }
+            let group: Vec<(usize, &SourcedManifest)> = manifests
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| rule_list(m) == list)
+                .collect();
+            for (index, result) in
+                process_rule_list(client, &output, &cmd, &group, global_node).await
+            {
+                any_failed |= result.is_err();
+                results[index] = result.unwrap_or_else(|failed| failed);
+            }
+            continue;
+        };
+        match process_manifest(client, &output, &cmd, &reconciler, sm, global_node).await {
+            Ok(result) => results[index] = result,
             Err((json_result, _err)) => {
-                results.push(json_result);
+                results[index] = json_result;
                 any_failed = true;
             }
         }
@@ -73,13 +94,12 @@ async fn process_manifest(
     client: &ProxmoxClient,
     output: &OutputConfig,
     cmd: &ApplyCommand,
+    reconciler: &AnyReconciler,
     sm: &SourcedManifest,
     global_node: Option<&str>,
 ) -> Result<serde_json::Value, (serde_json::Value, Error)> {
-    let reconciler = reconciler_for_kind(&sm.manifest.kind);
-
     // Get current state
-    let current = match get_current_state(&reconciler, client, sm, global_node).await {
+    let current = match get_current_state(reconciler, client, sm, global_node).await {
         Ok(c) => c,
         Err(e) => {
             let label = sm.label();
@@ -110,7 +130,7 @@ async fn process_manifest(
     let resolved_vmid = current.as_ref().and_then(|c| c.vmid).or(sm.manifest.vmid);
 
     // Compute diff
-    let action = compute_diff(&reconciler, current.as_ref(), sm);
+    let action = compute_diff(reconciler, current.as_ref(), sm);
 
     // Display diff
     if !output.is_json() {
@@ -140,7 +160,7 @@ async fn process_manifest(
     }
 
     let apply_result =
-        apply_action(&reconciler, client, &action, &apply_manifest, global_node).await;
+        apply_action(reconciler, client, &action, &apply_manifest, global_node).await;
 
     match apply_result {
         Ok(result) => {
@@ -167,7 +187,6 @@ async fn get_current_state(
     match reconciler {
         AnyReconciler::Vm(r) => r.get_current(client, &sm.manifest, global_node).await,
         AnyReconciler::Container(r) => r.get_current(client, &sm.manifest, global_node).await,
-        AnyReconciler::Firewall(r) => r.get_current(client, &sm.manifest, global_node).await,
     }
 }
 
@@ -180,7 +199,6 @@ fn compute_diff(
     match reconciler {
         AnyReconciler::Vm(r) => r.diff(current, &sm.manifest),
         AnyReconciler::Container(r) => r.diff(current, &sm.manifest),
-        AnyReconciler::Firewall(r) => r.diff(current, &sm.manifest),
     }
 }
 
@@ -195,6 +213,104 @@ async fn apply_action(
     match reconciler {
         AnyReconciler::Vm(r) => r.apply(client, action, manifest, global_node).await,
         AnyReconciler::Container(r) => r.apply(client, action, manifest, global_node).await,
-        AnyReconciler::Firewall(r) => r.apply(client, action, manifest, global_node).await,
     }
+}
+
+/// The rule list a firewall manifest writes to.
+fn rule_list(sm: &SourcedManifest) -> Option<(&FirewallScope, Option<&str>)> {
+    let manifest = &sm.manifest;
+    let scope = manifest.scope.as_ref()?;
+    let target = match scope {
+        FirewallScope::Cluster => None,
+        _ => manifest.target.as_deref(),
+    };
+    Some((scope, target))
+}
+
+/// Run all manifests of one rule list through the pipeline. They are matched
+/// against a single listing: rules are only told apart by their content, so two
+/// manifests must not be able to claim the same one.
+async fn process_rule_list(
+    client: &ProxmoxClient,
+    output: &OutputConfig,
+    cmd: &ApplyCommand,
+    group: &[(usize, &SourcedManifest)],
+    global_node: Option<&str>,
+) -> Vec<(usize, Result<serde_json::Value, serde_json::Value>)> {
+    let failed = |sm: &SourcedManifest, action: &reconciler::ReconcileAction, e: &Error| {
+        if !output.is_json() {
+            eprintln!("ERR {}: {e}", sm.label());
+        }
+        diff::result_json(sm, action, None, "error", Some(&e.to_string()))
+    };
+
+    let listed = FirewallReconciler::list(client, &group[0].1.manifest, global_node).await;
+    let (path, rules) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            return group
+                .iter()
+                .map(|&(i, sm)| (i, Err(failed(sm, &reconciler::ReconcileAction::NoOp, &e))))
+                .collect();
+        }
+    };
+
+    let manifests: Vec<&manifest::Manifest> = group.iter().map(|(_, sm)| &sm.manifest).collect();
+    let mut results = Vec::new();
+    let mut updates = Vec::new();
+    let mut creates = Vec::new();
+    for (&(index, sm), current) in group.iter().zip(match_rules(&manifests, &rules)) {
+        let current = match current {
+            Ok(current) => current,
+            Err(e) => {
+                let noop = reconciler::ReconcileAction::NoOp;
+                results.push((index, Err(failed(sm, &noop, &e))));
+                continue;
+            }
+        };
+        let action = FirewallReconciler.diff(current.as_ref(), &sm.manifest);
+        if !output.is_json() {
+            diff::format_diff(sm, &action, None);
+        }
+        let status = if cmd.dry_run { "planned" } else { "ok" };
+        let done = diff::result_json(sm, &action, None, status, None);
+        match &action {
+            _ if cmd.dry_run => results.push((index, Ok(done))),
+            reconciler::ReconcileAction::Update { .. } => {
+                let position = current.and_then(|c| c.position);
+                updates.push((index, sm, action, done, position));
+            }
+            reconciler::ReconcileAction::Create { .. } => {
+                creates.push((index, sm, action, done));
+            }
+            _ => results.push((index, Ok(done))),
+        }
+    }
+
+    // Updates go first: creating a rule shifts the positions below it.
+    for (index, sm, action, done, position) in updates {
+        let updated = match position {
+            Some(pos) => FirewallReconciler::update(client, &path, pos, &sm.manifest).await,
+            None => Err(Error::Other(
+                "cannot update rule: position unknown".to_string(),
+            )),
+        };
+        results.push((
+            index,
+            updated.map(|()| done).map_err(|e| failed(sm, &action, &e)),
+        ));
+    }
+
+    for (index, sm, action, done) in creates {
+        let reconciler::ReconcileAction::Create { params } = &action else {
+            continue;
+        };
+        let created = FirewallReconciler::create(client, &path, params).await;
+        results.push((
+            index,
+            created.map(|()| done).map_err(|e| failed(sm, &action, &e)),
+        ));
+    }
+
+    results
 }

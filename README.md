@@ -111,6 +111,7 @@ proxctl apply -f current.yaml --dry-run  # should show "noop" for all
 
 - **Idempotent** -- running apply twice produces "up to date" on the second run
 - **Patch semantics** -- only specified config keys are changed, others left untouched
+- **Firewall rules** -- matched by content, one manifest per rule, so two identical manifests are two rules. A changed manifest updates the rule with the same comment in place when only one manifest and one rule carry that comment; when several share it, apply reports an error for that manifest. Rules not in a manifest are never deleted
 - **Name or VMID** -- resources can be identified by name (auto-resolves VMID) or pinned by ID
 - **Multi-document** -- multiple resources in one file with `---` separators, or a directory of files
 - **Optional power state** -- add `state: running` or `state: stopped` to manage power, or omit to leave it alone

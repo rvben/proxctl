@@ -119,19 +119,19 @@ pub trait Reconciler {
 // -- Registry ----------------------------------------------------------------
 
 use super::container::ContainerReconciler;
-use super::firewall::FirewallReconciler;
 use super::vm::VmReconciler;
 
 pub enum AnyReconciler {
     Vm(VmReconciler),
     Container(ContainerReconciler),
-    Firewall(FirewallReconciler),
 }
 
-pub fn reconciler_for_kind(kind: &ResourceKind) -> AnyReconciler {
+/// The reconciler for a resource that can be handled on its own. Firewall rules
+/// have no identity of their own and are handled a whole list at a time.
+pub fn reconciler_for_kind(kind: &ResourceKind) -> Option<AnyReconciler> {
     match kind {
-        ResourceKind::Vm => AnyReconciler::Vm(VmReconciler),
-        ResourceKind::Container => AnyReconciler::Container(ContainerReconciler),
-        ResourceKind::FirewallRule => AnyReconciler::Firewall(FirewallReconciler),
+        ResourceKind::Vm => Some(AnyReconciler::Vm(VmReconciler)),
+        ResourceKind::Container => Some(AnyReconciler::Container(ContainerReconciler)),
+        ResourceKind::FirewallRule => None,
     }
 }
