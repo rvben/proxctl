@@ -54,6 +54,8 @@ struct State {
     writes: Vec<String>,
     /// Requests for routes the twin does not implement.
     unhandled: Vec<String>,
+    /// Answer the guest listing with this status instead.
+    listing_status: Option<u16>,
 }
 
 pub struct Cluster {
@@ -87,6 +89,10 @@ impl Cluster {
 
     pub fn guests(&self) -> Vec<Guest> {
         self.state().guests.clone()
+    }
+
+    pub fn fail_listing(&self, status: u16) {
+        self.state().listing_status = Some(status);
     }
 
     pub fn writes(&self) -> Vec<String> {
@@ -127,6 +133,13 @@ impl Cluster {
         output
     }
 
+    /// Run a command that must fail and return its error output.
+    pub fn fails(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(!output.status.success(), "`{}` succeeded", args.join(" "));
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
     /// Run a command that must succeed and return what it printed.
     pub fn ok(&self, args: &[&str]) -> String {
         let output = self.run(args);
@@ -163,6 +176,11 @@ impl Respond for Handler {
             .map(|(k, v)| (k.into_owned(), Value::String(v.into_owned())))
             .collect();
         let route = path.strip_prefix("/api2/json/").unwrap_or_default();
+        if route == "cluster/resources"
+            && let Some(status) = state.listing_status
+        {
+            return ResponseTemplate::new(status);
+        }
         match state.route(method, route, params) {
             Some(Ok(data)) => ResponseTemplate::new(200).set_body_json(json!({"data": data})),
             Some(Err(message)) => ResponseTemplate::new(500).set_body_string(message),

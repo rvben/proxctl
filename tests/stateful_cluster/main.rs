@@ -147,3 +147,77 @@ async fn apply_creates_each_guest_where_and_how_the_manifest_says() {
     cluster.ok(&["apply", "-f", &manifests]);
     assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_creates_each_guest_under_the_manifests_vmid() {
+    let cluster = Cluster::start().await;
+    let manifests = cluster.file(
+        "pinned.yaml",
+        "kind: vm\nvmid: 500\nname: a\nnode: pve2\nconfig:\n  memory: 512\n\
+         ---\nkind: vm\nvmid: 501\nname: b\nnode: pve2\nstate: running\nconfig:\n  memory: 512\n\
+         ---\nkind: container\nvmid: 502\nname: c\nnode: pve2\nconfig:\n  memory: 512\n\
+         ---\nkind: container\nvmid: 503\nname: d\nnode: pve2\nstate: running\nconfig:\n  memory: 512\n",
+    );
+
+    cluster.ok(&["apply", "-f", &manifests]);
+    let writes = cluster.writes();
+    cluster.ok(&["apply", "-f", &manifests]);
+
+    let stored: Vec<_> = cluster
+        .guests()
+        .into_iter()
+        .map(|g| (g.vmid, g.kind, g.status))
+        .collect();
+    let want = |vmid, kind: &str, status: &str| (vmid, kind.to_string(), status.to_string());
+    assert_eq!(
+        stored,
+        [
+            want(500, "qemu", "stopped"),
+            want(501, "qemu", "running"),
+            want(502, "lxc", "stopped"),
+            want(503, "lxc", "running"),
+        ]
+    );
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_creates_under_the_vmid_when_a_default_node_is_set() {
+    let cluster = Cluster::start().await;
+    let manifests = cluster.file(
+        "pinned.yaml",
+        "kind: vm\nvmid: 500\nconfig:\n  memory: 512\n\
+         ---\nkind: container\nvmid: 501\nconfig:\n  memory: 512\n",
+    );
+
+    cluster.ok(&["--node", "pve2", "apply", "-f", &manifests]);
+    cluster.ok(&["--node", "pve2", "apply", "-f", &manifests]);
+
+    let stored: Vec<_> = cluster
+        .guests()
+        .into_iter()
+        .map(|g| (g.vmid, g.node))
+        .collect();
+    assert_eq!(stored, [(500, "pve2".into()), (501, "pve2".into())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_creates_nothing_when_the_guest_lookup_fails() {
+    let cluster = Cluster::start().await;
+    let manifests = cluster.file(
+        "pinned.yaml",
+        "kind: vm\nvmid: 500\nconfig:\n  memory: 512\n\
+         ---\nkind: container\nvmid: 501\nconfig:\n  memory: 512\n",
+    );
+
+    for status in [401, 403, 500, 595] {
+        cluster.fail_listing(status);
+        for args in [&[][..], &["--node", "pve2"][..]] {
+            let mut args = args.to_vec();
+            args.extend(["apply", "-f", &manifests]);
+            cluster.fails(&args);
+        }
+    }
+
+    assert_eq!(cluster.writes(), Vec::<String>::new());
+}

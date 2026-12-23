@@ -54,10 +54,12 @@ impl Reconciler for ContainerReconciler {
         &self,
         client: &ProxmoxClient,
         manifest: &Manifest,
-        global_node: Option<&str>,
+        _global_node: Option<&str>,
     ) -> Result<Option<ResourceState>, Error> {
         let (vmid, node) = if let Some(vmid) = manifest.vmid {
-            match client.resolve_node_for_vmid(vmid, global_node).await {
+            // Ask the cluster where the guest is, not the default node: a VMID
+            // that nothing holds is a guest to create.
+            match client.resolve_node(vmid).await {
                 Ok(n) => (vmid, n),
                 Err(Error::NotFound(_)) => return Ok(None),
                 Err(e) => return Err(e),
@@ -195,7 +197,10 @@ impl Reconciler for ContainerReconciler {
                     }
                 };
 
-                let next_id = client.next_vmid().await?;
+                let next_id = match manifest.vmid {
+                    Some(vmid) => vmid,
+                    None => client.next_vmid().await?,
+                };
                 let mut api_params: Vec<(String, String)> =
                     vec![("vmid".to_string(), next_id.to_string())];
                 if let Some(name) = &manifest.name {
@@ -275,7 +280,10 @@ impl Reconciler for ContainerReconciler {
                     }
                 };
 
-                let next_id = client.next_vmid().await?;
+                let next_id = match manifest.vmid {
+                    Some(vmid) => vmid,
+                    None => client.next_vmid().await?,
+                };
                 let mut api_params: Vec<(String, String)> =
                     vec![("vmid".to_string(), next_id.to_string())];
                 if let Some(name) = &manifest.name {
