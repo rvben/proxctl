@@ -1,6 +1,6 @@
 //! A Proxmox VE cluster that remembers what it was told.
 //!
-//! It holds guests: a write changes them and later reads
+//! It holds guests and firewall rules: a write changes them and later reads
 //! show the result, so a test can run several commands and check where the
 //! cluster ended up. Routes, parameter names and the `{"data": ...}` envelope
 //! follow the Proxmox VE API viewer, except that `cluster/nextid` answers
@@ -10,7 +10,8 @@
 //!
 //! - `pve1` is listed first by `/nodes`.
 //! - A guest addressed on the wrong node or as the wrong type gets a 500.
-//! - A config PUT merges the parameters it is given.
+//! - A config or rule PUT merges the parameters it is given.
+//! - A new firewall rule is inserted at position 0.
 //! - Tasks and power changes finish before the request is answered.
 //! - A repeated form parameter keeps its last value.
 
@@ -50,6 +51,8 @@ pub fn guest(vmid: u32, node: &str, kind: &str, status: &str, config: Value) -> 
 #[derive(Default)]
 struct State {
     guests: Vec<Guest>,
+    /// Rules per list path, such as `cluster/firewall/rules`.
+    rules: std::collections::BTreeMap<String, Vec<Map<String, Value>>>,
     /// Every request that was not a GET, as `METHOD path`.
     writes: Vec<String>,
     /// Requests for routes the twin does not implement.
@@ -87,8 +90,32 @@ impl Cluster {
         self.state().guests.push(guest);
     }
 
+    pub fn seed_rules(&self, list: &str, rules: Value) {
+        let rules = rules.as_array().expect("rule array");
+        let rules = rules
+            .iter()
+            .map(|r| r.as_object().expect("rule object").clone())
+            .collect();
+        self.state().rules.insert(list.into(), rules);
+    }
+
+    pub fn guest(&self, vmid: u32) -> Guest {
+        let state = self.state();
+        let found = state.guests.iter().find(|g| g.vmid == vmid);
+        found.unwrap_or_else(|| panic!("no guest {vmid}")).clone()
+    }
+
     pub fn guests(&self) -> Vec<Guest> {
         self.state().guests.clone()
+    }
+
+    pub fn rules(&self, list: &str) -> Value {
+        json!(self.state().rules.get(list).cloned().unwrap_or_default())
+    }
+
+    /// Change stored records behind the CLI's back.
+    pub fn drift(&self, change: impl FnOnce(&mut Vec<Guest>)) {
+        change(&mut self.state().guests);
     }
 
     pub fn fail_listing(&self, status: u16) {
@@ -209,6 +236,13 @@ impl State {
             ("GET", ["nodes", _, "tasks", _, "status"]) => {
                 Some(Ok(json!({"status": "stopped", "exitstatus": "OK"})))
             }
+            (_, ["cluster", "firewall", "rules", pos @ ..]) => {
+                self.rule(method, "cluster/firewall/rules".into(), pos, params)
+            }
+            (_, ["nodes", node, "firewall", "rules", pos @ ..]) => {
+                let list = format!("nodes/{node}/firewall/rules");
+                self.rule(method, list, pos, params)
+            }
             (_, ["nodes", node, kind @ ("qemu" | "lxc")]) if method == "POST" => {
                 Some(self.create(node, kind, params))
             }
@@ -226,6 +260,10 @@ impl State {
                         "Configuration file '{node}/{kind}/{vmid}' does not exist"
                     )));
                 };
+                if let ["firewall", "rules", pos @ ..] = rest {
+                    let list = format!("nodes/{node}/{kind}/{vmid}/firewall/rules");
+                    return self.rule(method, list, pos, params);
+                }
                 self.guest(method, index, rest, params)
             }
             _ => None,
@@ -316,6 +354,40 @@ impl State {
             ("DELETE", []) => {
                 let gone = self.guests.remove(index);
                 upid(&gone.node, "destroy", gone.vmid)
+            }
+            _ => return None,
+        };
+        Some(Ok(data))
+    }
+
+    fn rule(
+        &mut self,
+        method: &str,
+        list: String,
+        pos: &[&str],
+        params: Map<String, Value>,
+    ) -> Answer {
+        let rules = self.rules.entry(list).or_default();
+        let data = match (method, pos) {
+            ("GET", []) => rules
+                .iter()
+                .enumerate()
+                .map(|(i, rule)| {
+                    let mut rule = rule.clone();
+                    rule.insert("pos".into(), json!(i));
+                    Value::Object(rule)
+                })
+                .collect(),
+            ("POST", []) => {
+                if !params.contains_key("type") || !params.contains_key("action") {
+                    return Some(Err("type and action are required".into()));
+                }
+                rules.insert(0, params);
+                Value::Null
+            }
+            ("PUT", [pos]) => {
+                rules.get_mut(pos.parse::<usize>().ok()?)?.extend(params);
+                Value::Null
             }
             _ => return None,
         };

@@ -221,3 +221,196 @@ async fn apply_creates_nothing_when_the_guest_lookup_fails() {
 
     assert_eq!(cluster.writes(), Vec::<String>::new());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_by_name_updates_only_that_vm() {
+    let cluster = Cluster::start().await;
+    // The container shares the VM's name, and the VM lives on the second node.
+    cluster.seed(guest(
+        100,
+        "pve1",
+        "lxc",
+        "stopped",
+        json!({"hostname": "web", "memory": "512"}),
+    ));
+    cluster.seed(guest(
+        101,
+        "pve2",
+        "qemu",
+        "stopped",
+        json!({"name": "web", "memory": "2048", "cores": "2"}),
+    ));
+    let container = cluster.guest(100);
+    let manifest = cluster.file(
+        "web.yaml",
+        "kind: vm\nname: web\nstate: running\nconfig:\n  memory: 4096\n",
+    );
+
+    cluster.ok(&["apply", "-f", &manifest]);
+
+    let vm = cluster.guest(101);
+    assert_eq!(vm.status, "running");
+    assert_eq!(
+        Value::Object(vm.config),
+        json!({"name": "web", "memory": "4096", "cores": "2"})
+    );
+    assert_eq!(cluster.guest(100), container);
+
+    let writes = cluster.writes();
+    cluster.ok(&["apply", "-f", &manifest]);
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_stopped_shuts_a_container_down_cleanly() {
+    let cluster = Cluster::start().await;
+    cluster.seed(guest(
+        105,
+        "pve2",
+        "lxc",
+        "running",
+        json!({"hostname": "db", "memory": "512"}),
+    ));
+    let manifest = cluster.file(
+        "db.yaml",
+        "kind: container\nvmid: 105\nstate: stopped\nconfig:\n  memory: 1024\n",
+    );
+
+    cluster.ok(&["apply", "-f", &manifest]);
+
+    let container = cluster.guest(105);
+    assert_eq!(container.status, "stopped");
+    assert_eq!(container.power, ["shutdown"]);
+    assert_eq!(container.config["memory"], "1024");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_firewall_rules_by_exact_comment_and_scope() {
+    let cluster = Cluster::start().await;
+    cluster.seed(guest(
+        200,
+        "pve2",
+        "lxc",
+        "running",
+        json!({"hostname": "proxy"}),
+    ));
+    let admin = json!({"type": "in", "action": "ACCEPT", "comment": "web admin",
+                       "dport": "8443", "enable": "0"});
+    cluster.seed_rules("cluster/firewall/rules", json!([admin]));
+    let manifests = cluster.file(
+        "rules.yaml",
+        "kind: firewall-rule\nscope: cluster\nconfig:\n  type: in\n  action: ACCEPT\n  comment: web\n  dport: 443\n\
+         ---\nkind: firewall-rule\nscope: container\ntarget: \"200\"\nconfig:\n  type: in\n  action: DROP\n  comment: ssh\n  dport: 22\n",
+    );
+
+    cluster.ok(&["apply", "-f", &manifests]);
+
+    let web = json!({"type": "in", "action": "ACCEPT", "comment": "web", "dport": "443"});
+    assert_eq!(cluster.rules("cluster/firewall/rules"), json!([web, admin]));
+    let ssh = json!({"type": "in", "action": "DROP", "comment": "ssh", "dport": "22"});
+    assert_eq!(
+        cluster.rules("nodes/pve2/lxc/200/firewall/rules"),
+        json!([ssh])
+    );
+
+    // A changed manifest updates the matching rule in place.
+    let narrowed = cluster.file(
+        "narrowed.yaml",
+        "kind: firewall-rule\nscope: cluster\nconfig:\n  type: in\n  action: DROP\n  comment: web admin\n",
+    );
+    cluster.ok(&["apply", "-f", &narrowed]);
+
+    let mut dropped = admin.clone();
+    dropped["action"] = "DROP".into();
+    assert_eq!(
+        cluster.rules("cluster/firewall/rules"),
+        json!([web, dropped])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exported_manifests_restore_what_was_changed() {
+    let cluster = Cluster::start().await;
+    cluster.seed(guest(
+        100,
+        "pve2",
+        "qemu",
+        "stopped",
+        json!({"name": "app", "memory": "2048", "onboot": "0"}),
+    ));
+    cluster.seed(guest(
+        101,
+        "pve1",
+        "lxc",
+        "running",
+        json!({"hostname": "cache", "memory": "256"}),
+    ));
+    let rule = json!({"type": "in", "action": "ACCEPT", "comment": "metrics", "enable": "0"});
+    cluster.seed_rules("nodes/pve2/firewall/rules", json!([rule]));
+    let original = cluster.guests();
+
+    // Text output is YAML.
+    let files = [
+        ("vm.yaml", vec!["vm", "--all", "--include-state"]),
+        ("ct.yaml", vec!["container", "cache", "--include-state"]),
+        ("fw.yaml", vec!["firewall", "node", "pve2"]),
+    ]
+    .map(|(name, what)| {
+        let mut args = vec!["-o", "text", "export"];
+        args.extend(what);
+        cluster.file(name, &cluster.ok(&args))
+    });
+
+    cluster.drift(|guests| {
+        for g in guests {
+            g.config.insert("memory".into(), "64".into());
+        }
+    });
+    cluster.seed_rules(
+        "nodes/pve2/firewall/rules",
+        json!([{"type": "in", "action": "DROP", "comment": "metrics", "enable": "1"}]),
+    );
+
+    for file in &files {
+        cluster.ok(&["apply", "-f", file]);
+    }
+
+    assert_eq!(cluster.guests(), original);
+    assert_eq!(cluster.rules("nodes/pve2/firewall/rules"), json!([rule]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_commands_act_on_the_guest_they_name() {
+    let cluster = Cluster::start().await;
+    cluster.seed(guest(
+        100,
+        "pve1",
+        "qemu",
+        "stopped",
+        json!({"name": "a", "onboot": "0"}),
+    ));
+    cluster.seed(guest(
+        101,
+        "pve2",
+        "qemu",
+        "stopped",
+        json!({"name": "b", "onboot": "0"}),
+    ));
+    let other = cluster.guest(100);
+
+    cluster.ok(&["vm", "start", "101"]);
+    cluster.ok(&["vm", "start", "101"]);
+    cluster.ok(&["vm", "set", "101", "--memory", "4096", "--onboot", "true"]);
+
+    let vm = cluster.guest(101);
+    assert_eq!(vm.status, "running");
+    assert_eq!(vm.power, ["start"], "a running VM is not started again");
+    assert_eq!(
+        Value::Object(vm.config),
+        json!({"name": "b", "memory": "4096", "onboot": "1"})
+    );
+    assert_eq!(cluster.guest(100), other);
+
+    cluster.ok(&["--yes", "vm", "destroy", "101"]);
+    assert_eq!(cluster.guests(), [other]);
+}
