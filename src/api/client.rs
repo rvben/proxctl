@@ -200,15 +200,17 @@ impl ProxmoxClient {
             .ok_or_else(|| Error::NotFound(format!("VM {vmid}")))
     }
 
-    /// Resolves the node for a VMID. If `explicit_node` is provided, returns it directly.
+    /// Resolves the node of an existing guest. The cluster's answer wins over
+    /// `default_node` (`--node` or `PROXMOX_NODE`), which is used only for a
+    /// VMID the cluster does not list.
     pub async fn resolve_node_for_vmid(
         &self,
         vmid: u32,
-        explicit_node: Option<&str>,
+        default_node: Option<&str>,
     ) -> Result<String, Error> {
-        match explicit_node {
-            Some(node) => Ok(node.to_string()),
-            None => self.resolve_node(vmid).await,
+        match (self.resolve_node(vmid).await, default_node) {
+            (Err(Error::NotFound(_)), Some(node)) => Ok(node.to_string()),
+            (found, _) => found,
         }
     }
 

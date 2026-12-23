@@ -151,11 +151,13 @@ pub async fn run(
             timeout,
             r#async,
         } => {
-            let n = require_node(node.as_deref(), global_node)?;
+            let n = client
+                .resolve_node_for_vmid(vmid, node.as_deref().or(global_node))
+                .await?;
             create(
                 client,
                 out,
-                n,
+                &n,
                 vmid,
                 storage.as_deref(),
                 &mode,

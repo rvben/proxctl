@@ -234,6 +234,18 @@ impl State {
                 let free = (100..).find(|id| self.guests.iter().all(|g| g.vmid != *id));
                 Some(Ok(json!(free.expect("free vmid").to_string())))
             }
+            ("POST", ["nodes", node, "vzdump"]) => {
+                let vmid = params.get("vmid").and_then(Value::as_str);
+                let vmid: u32 = vmid.and_then(|v| v.parse().ok()).unwrap_or_default();
+                if !self
+                    .guests
+                    .iter()
+                    .any(|g| g.vmid == vmid && g.node == *node)
+                {
+                    return Some(Err(format!("unable to find VM '{vmid}'")));
+                }
+                Some(Ok(upid(node, "vzdump", vmid)))
+            }
             ("GET", ["nodes"]) => Some(Ok(json!(
                 NODES.map(|n| json!({"node": n, "status": "online"}))
             ))),

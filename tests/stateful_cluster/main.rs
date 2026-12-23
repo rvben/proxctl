@@ -472,3 +472,63 @@ async fn an_exported_guest_can_be_created_again() {
 
     assert_eq!(cluster.guests(), original);
 }
+
+// `--node` (or PROXMOX_NODE) is a default, so it must not override where the
+// cluster says an existing guest is.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_changes_a_guest_where_it_is_when_another_node_is_default() {
+    let cluster = with_sources().await;
+    let change = |kind: &str, vmid: u32, rest: &str| {
+        cluster.file(
+            "change.yaml",
+            &format!("kind: {kind}\nvmid: {vmid}\n{rest}"),
+        )
+    };
+
+    for (kind, vmid) in [("vm", 100), ("container", 101)] {
+        // Config only, state only, then both at once.
+        for rest in [
+            "config:\n  memory: 1024\n",
+            "state: running\nconfig:\n  memory: 1024\n",
+            "state: stopped\nconfig:\n  memory: 2048\n",
+        ] {
+            let manifest = change(kind, vmid, rest);
+            cluster.ok(&["--node", "pve1", "apply", "-f", &manifest]);
+        }
+        let changed = cluster.guest(vmid);
+        assert_eq!(changed.node, "pve2");
+        assert_eq!(changed.config["memory"], "2048");
+        assert_eq!(changed.power, ["start", "shutdown"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guest_commands_go_where_the_guest_is_when_another_node_is_default() {
+    let cluster = with_sources().await;
+    let rules = cluster.file(
+        "rules.yaml",
+        "kind: firewall-rule\nscope: vm\ntarget: \"100\"\n\
+         config:\n  type: in\n  action: ACCEPT\n  comment: ssh\n",
+    );
+
+    for args in [
+        &["vm", "start", "100"][..],
+        &["container", "start", "101"],
+        &["export", "vm", "100"],
+        &["export", "container", "101"],
+        &["backup", "create", "100"],
+        &["apply", "-f", &rules],
+        &["export", "firewall", "vm", "100"],
+    ] {
+        cluster.ok(&[&["--node", "pve1"], args].concat());
+    }
+
+    assert_eq!(cluster.guest(100).status, "running");
+    assert_eq!(cluster.guest(101).status, "running");
+    let ssh = json!({"type": "in", "action": "ACCEPT", "comment": "ssh"});
+    assert_eq!(
+        cluster.rules("nodes/pve2/qemu/100/firewall/rules"),
+        json!([ssh])
+    );
+}
