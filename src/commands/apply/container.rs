@@ -4,7 +4,9 @@ use crate::api::Error;
 use crate::api::client::ProxmoxClient;
 
 use super::manifest::{DesiredState, Manifest, yaml_value_to_string};
-use super::reconciler::{ApplyResult, ConfigChange, ReconcileAction, Reconciler, ResourceState};
+use super::reconciler::{
+    ApplyResult, ConfigChange, ReconcileAction, Reconciler, ResourceState, create_params,
+};
 
 pub struct ContainerReconciler;
 
@@ -201,14 +203,8 @@ impl Reconciler for ContainerReconciler {
                     Some(vmid) => vmid,
                     None => client.next_vmid().await?,
                 };
-                let mut api_params: Vec<(String, String)> =
-                    vec![("vmid".to_string(), next_id.to_string())];
-                if let Some(name) = &manifest.name {
-                    api_params.push(("hostname".to_string(), name.clone()));
-                }
-                for (k, v) in params {
-                    api_params.push((k.clone(), v.clone()));
-                }
+                let api_params =
+                    create_params(next_id, "hostname", manifest.name.as_deref(), params);
 
                 let param_refs: Vec<(&str, &str)> = api_params
                     .iter()
@@ -284,14 +280,8 @@ impl Reconciler for ContainerReconciler {
                     Some(vmid) => vmid,
                     None => client.next_vmid().await?,
                 };
-                let mut api_params: Vec<(String, String)> =
-                    vec![("vmid".to_string(), next_id.to_string())];
-                if let Some(name) = &manifest.name {
-                    api_params.push(("hostname".to_string(), name.clone()));
-                }
-                for (k, v) in params {
-                    api_params.push((k.clone(), v.clone()));
-                }
+                let api_params =
+                    create_params(next_id, "hostname", manifest.name.as_deref(), params);
 
                 let param_refs: Vec<(&str, &str)> = api_params
                     .iter()

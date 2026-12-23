@@ -71,6 +71,27 @@ pub struct ApplyResult {
     pub message: String,
 }
 
+// -- Create parameters -------------------------------------------------------
+
+/// Parameters for creating a guest. `name_key` is what the guest type calls its
+/// name; an exported manifest carries it in the config too, and the API refuses
+/// a parameter sent twice, so the config entry wins.
+pub fn create_params(
+    vmid: u32,
+    name_key: &str,
+    name: Option<&str>,
+    config: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut params = vec![("vmid".to_string(), vmid.to_string())];
+    if let Some(name) = name
+        && !config.contains_key(name_key)
+    {
+        params.push((name_key.to_string(), name.to_string()));
+    }
+    params.extend(config.iter().map(|(k, v)| (k.clone(), v.clone())));
+    params
+}
+
 // -- Trait -------------------------------------------------------------------
 
 pub trait Reconciler {

@@ -457,3 +457,18 @@ async fn an_empty_json_export_is_an_empty_array() {
 
     assert_eq!(exported.trim(), "[]");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exported_guest_can_be_created_again() {
+    let cluster = with_sources().await;
+    let files = [("vm.yaml", "vm", "100"), ("ct.yaml", "container", "101")]
+        .map(|(file, kind, id)| cluster.file(file, &cluster.ok(&["export", kind, id])));
+    let original = cluster.guests();
+    cluster.drift(Vec::clear);
+
+    for file in &files {
+        cluster.ok(&["apply", "-f", file]);
+    }
+
+    assert_eq!(cluster.guests(), original);
+}

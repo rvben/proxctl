@@ -13,7 +13,8 @@
 //! - A config or rule PUT merges the parameters it is given.
 //! - A new firewall rule is inserted at position 0.
 //! - Tasks and power changes finish before the request is answered.
-//! - A repeated form parameter keeps its last value.
+//! - A parameter sent twice is refused, as the server decodes it into an array
+//!   (`decode_urlencoded` in pve-http-server).
 
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -198,10 +199,13 @@ impl Respond for Handler {
         // A form body is encoded like a query string.
         let mut form = request.url.clone();
         form.set_query(Some(&String::from_utf8_lossy(&request.body)));
-        let params: Map<String, Value> = form
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), Value::String(v.into_owned())))
-            .collect();
+        let mut params = Map::new();
+        for (k, v) in form.query_pairs() {
+            let repeated = params.insert(k.into_owned(), Value::String(v.into_owned()));
+            if repeated.is_some() {
+                return ResponseTemplate::new(400).set_body_string("type check ('string') failed");
+            }
+        }
         let route = path.strip_prefix("/api2/json/").unwrap_or_default();
         if route == "cluster/resources"
             && let Some(status) = state.listing_status
