@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.12](https://github.com/rvben/proxctl/compare/v0.2.11...v0.2.12) - 2026-12-24
+
+### Fixed
+
+- do not export or send a rule's derived ip version ([0a95e6d](https://github.com/rvben/proxctl/commit/0a95e6d528b0506e60bbd212095532b5a5c7aafc))
+- leave a firewall rule that is already in place alone ([ef7e0d7](https://github.com/rvben/proxctl/commit/ef7e0d73c9b4b75385465190826ab57368d9a0f4))
+- find a guest created earlier in the same apply ([ee09b7a](https://github.com/rvben/proxctl/commit/ee09b7a526f1609281df597ac79215e7c306e706))
+- act on a guest where it is, not on the default node ([de15376](https://github.com/rvben/proxctl/commit/de15376e0ce7139623ce9cc9e8a1b9840c7c2e6f))
+- create an exported guest without repeating its name ([25a0565](https://github.com/rvben/proxctl/commit/25a0565ec9eebb145f05977c9122a7f825e83da9))
+- export YAML when redirected, and apply what --json writes ([d2d1fa4](https://github.com/rvben/proxctl/commit/d2d1fa4ad150d04c72a0bc4bbb326bd4efbbc6d4))
+- create guests under the VMID the manifest names ([b501d7c](https://github.com/rvben/proxctl/commit/b501d7cc0e613ecec5813ff9eda15adae4efb7df))
+- accept the string cluster/nextid answers with ([5d719bc](https://github.com/rvben/proxctl/commit/5d719bc3f2f062296236bebbbc801fcb909f33e0))
+
 ## [0.2.11](https://github.com/rvben/proxctl/compare/v0.2.10...v0.2.11) - 2026-09-27
 
 ### Fixed
