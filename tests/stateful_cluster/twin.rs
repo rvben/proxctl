@@ -383,6 +383,9 @@ impl State {
         pos: &[&str],
         params: Map<String, Value>,
     ) -> Answer {
+        if params.contains_key("ipversion") {
+            return Some(Err("property is not defined in schema".into()));
+        }
         let rules = self.rules.entry(list).or_default();
         let data = match (method, pos) {
             ("GET", []) => rules
@@ -390,6 +393,11 @@ impl State {
                 .enumerate()
                 .map(|(i, rule)| {
                     let mut rule = rule.clone();
+                    // The server derives this from the addresses and lists it,
+                    // but does not accept it back.
+                    if rule.contains_key("source") || rule.contains_key("dest") {
+                        rule.insert("ipversion".into(), json!(4));
+                    }
                     rule.insert("pos".into(), json!(i));
                     Value::Object(rule)
                 })

@@ -40,7 +40,7 @@ fn container_denylist() -> HashSet<&'static str> {
 }
 
 fn firewall_denylist() -> HashSet<&'static str> {
-    ["pos", "digest"].into()
+    ["pos", "digest", "ipversion"].into()
 }
 
 fn is_denied(key: &str, denylist: &HashSet<&str>, full: bool) -> bool {

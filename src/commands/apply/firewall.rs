@@ -76,6 +76,17 @@ impl FirewallReconciler {
     }
 }
 
+/// The settings a manifest asks for. `ipversion` is derived by the server from
+/// the addresses and refused when sent; a full export includes it.
+fn desired_config(manifest: &Manifest) -> HashMap<String, String> {
+    manifest
+        .config
+        .iter()
+        .filter(|(k, _)| k.as_str() != "ipversion")
+        .map(|(k, v)| (k.clone(), yaml_value_to_string(v)))
+        .collect()
+}
+
 fn rule_position(rule: &serde_json::Value) -> Option<u32> {
     rule.get("pos").and_then(|v| v.as_u64()).map(|p| p as u32)
 }
@@ -85,7 +96,7 @@ fn rule_config(rule: &serde_json::Value) -> HashMap<String, String> {
     rule.as_object()
         .into_iter()
         .flatten()
-        .filter(|(k, _)| !matches!(k.as_str(), "pos" | "digest"))
+        .filter(|(k, _)| !matches!(k.as_str(), "pos" | "digest" | "ipversion"))
         .map(|(k, v)| {
             let val = match v {
                 serde_json::Value::String(s) => s.clone(),
@@ -110,11 +121,8 @@ impl Reconciler for FirewallReconciler {
         let rules: Vec<serde_json::Value> = client.get(&path).await?;
 
         // A rule that is already there as written needs no key to match it.
-        let desired: HashMap<String, String> = manifest
-            .config
-            .iter()
-            .map(|(k, v)| (k.clone(), yaml_value_to_string(v)))
-            .collect();
+        let mut desired = desired_config(manifest);
+        desired.retain(|k, _| !matches!(k.as_str(), "pos" | "digest"));
         if let Some(rule) = rules.iter().find(|r| rule_config(r) == desired) {
             return Ok(Some(ResourceState {
                 vmid: None,
@@ -162,27 +170,27 @@ impl Reconciler for FirewallReconciler {
 
     fn diff(&self, current: Option<&ResourceState>, desired: &Manifest) -> ReconcileAction {
         let Some(current) = current else {
-            let params: HashMap<String, String> = desired
-                .config
-                .iter()
-                .map(|(k, v)| (k.clone(), yaml_value_to_string(v)))
-                .collect();
-            return ReconcileAction::Create { params };
+            return ReconcileAction::Create {
+                params: desired_config(desired),
+            };
         };
 
         let mut changes = Vec::new();
-        for (key, desired_val) in &desired.config {
-            let desired_str = yaml_value_to_string(desired_val);
-            let current_val = current.config.get(key);
+        for (key, desired_str) in desired_config(desired) {
+            // Where the listed rule sat when it was exported is not a setting.
+            if matches!(key.as_str(), "pos" | "digest") {
+                continue;
+            }
+            let current_val = current.config.get(&key);
             match current_val {
                 Some(cv) if *cv == desired_str => {}
                 Some(cv) => changes.push(ConfigChange {
-                    key: key.clone(),
+                    key,
                     old: Some(cv.clone()),
                     new: desired_str,
                 }),
                 None => changes.push(ConfigChange {
-                    key: key.clone(),
+                    key,
                     old: None,
                     new: desired_str,
                 }),
@@ -237,11 +245,7 @@ impl Reconciler for FirewallReconciler {
 
                 let path = format!("{}/{pos}", Self::rules_path(manifest, node.as_deref())?);
 
-                let params: Vec<(String, String)> = manifest
-                    .config
-                    .iter()
-                    .map(|(k, v)| (k.clone(), yaml_value_to_string(v)))
-                    .collect();
+                let params: Vec<(String, String)> = desired_config(manifest).into_iter().collect();
                 let param_refs: Vec<(&str, &str)> = params
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))

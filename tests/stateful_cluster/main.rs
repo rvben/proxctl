@@ -595,3 +595,26 @@ async fn a_narrower_rule_does_not_stand_in_for_a_rule_without_a_comment() {
         json!([every_port, ssh])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exported_address_rule_can_be_restored() {
+    let cluster = Cluster::start().await;
+    let rules = json!([
+        {"type": "in", "action": "ACCEPT", "comment": "lan", "source": "192.0.2.0/24"},
+    ]);
+    cluster.seed_rules("cluster/firewall/rules", rules.clone());
+
+    for args in [&[][..], &["--full"]] {
+        let export = [&["export", "firewall", "cluster"], args].concat();
+        let exported = cluster.file("rules.yaml", &cluster.ok(&export));
+        cluster.seed_rules("cluster/firewall/rules", json!([]));
+
+        cluster.ok(&["apply", "-f", &exported]);
+        let writes = cluster.writes();
+        cluster.ok(&["apply", "-f", &exported]);
+
+        assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+        let listed = cluster.rules("cluster/firewall/rules");
+        assert_eq!(listed[0]["source"], "192.0.2.0/24");
+    }
+}
