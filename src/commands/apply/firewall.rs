@@ -76,6 +76,28 @@ impl FirewallReconciler {
     }
 }
 
+fn rule_position(rule: &serde_json::Value) -> Option<u32> {
+    rule.get("pos").and_then(|v| v.as_u64()).map(|p| p as u32)
+}
+
+/// The settings of a listed rule, without where it sits in the list.
+fn rule_config(rule: &serde_json::Value) -> HashMap<String, String> {
+    rule.as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !matches!(k.as_str(), "pos" | "digest"))
+        .map(|(k, v)| {
+            let val = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                other => other.to_string(),
+            };
+            (k.clone(), val)
+        })
+        .collect()
+}
+
 impl Reconciler for FirewallReconciler {
     async fn get_current(
         &self,
@@ -83,59 +105,47 @@ impl Reconciler for FirewallReconciler {
         manifest: &Manifest,
         global_node: Option<&str>,
     ) -> Result<Option<ResourceState>, Error> {
-        let comment = manifest
-            .config
-            .get("comment")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
-        // No comment means no matching key; always create
-        let comment = match comment {
-            Some(c) if !c.is_empty() => c,
-            _ => return Ok(None),
-        };
-
         let node = Self::resolve_node_for_scope(client, manifest, global_node).await?;
         let path = Self::rules_path(manifest, node.as_deref())?;
         let rules: Vec<serde_json::Value> = client.get(&path).await?;
 
+        // A rule that is already there as written needs no key to match it.
+        let desired: HashMap<String, String> = manifest
+            .config
+            .iter()
+            .map(|(k, v)| (k.clone(), yaml_value_to_string(v)))
+            .collect();
+        if let Some(rule) = rules.iter().find(|r| rule_config(r) == desired) {
+            return Ok(Some(ResourceState {
+                vmid: None,
+                node,
+                power_state: None,
+                config: rule_config(rule),
+                position: rule_position(rule),
+            }));
+        }
+
+        // Otherwise the comment is the key; without one there is nothing to update.
+        let comment = match desired.get("comment") {
+            Some(c) if !c.is_empty() => c,
+            _ => return Ok(None),
+        };
+
         let matches: Vec<(u32, &serde_json::Value)> = rules
             .iter()
-            .filter_map(|r| {
-                let rc = r.get("comment").and_then(|v| v.as_str())?;
-                if rc == comment {
-                    let pos = r.get("pos").and_then(|v| v.as_u64())? as u32;
-                    Some((pos, r))
-                } else {
-                    None
-                }
-            })
+            .filter(|r| r.get("comment").and_then(|v| v.as_str()) == Some(comment))
+            .filter_map(|r| Some((rule_position(r)?, r)))
             .collect();
 
         match matches.len() {
             0 => Ok(None),
             1 => {
                 let (pos, rule) = &matches[0];
-                let mut config = HashMap::new();
-                if let Some(obj) = rule.as_object() {
-                    for (k, v) in obj {
-                        if k == "pos" {
-                            continue;
-                        }
-                        let val = match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            serde_json::Value::Number(n) => n.to_string(),
-                            serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
-                            other => other.to_string(),
-                        };
-                        config.insert(k.clone(), val);
-                    }
-                }
                 Ok(Some(ResourceState {
                     vmid: None,
                     node,
                     power_state: None,
-                    config,
+                    config: rule_config(rule),
                     position: Some(*pos),
                 }))
             }

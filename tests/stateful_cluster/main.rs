@@ -555,3 +555,43 @@ async fn apply_finds_a_guest_it_created_earlier_in_the_same_run() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn applying_an_exported_ruleset_changes_nothing() {
+    let cluster = Cluster::start().await;
+    let rules = json!([
+        {"type": "in", "action": "ACCEPT", "dport": "22"},
+        {"type": "in", "action": "ACCEPT", "comment": "web", "dport": "80"},
+        {"type": "in", "action": "ACCEPT", "comment": "web", "dport": "443"},
+        {"type": "in", "action": "DROP"},
+    ]);
+    cluster.seed_rules("cluster/firewall/rules", rules.clone());
+    let exported = cluster.file(
+        "rules.yaml",
+        &cluster.ok(&["export", "firewall", "cluster"]),
+    );
+
+    cluster.ok(&["apply", "-f", &exported]);
+
+    assert_eq!(cluster.writes(), Vec::<String>::new());
+    assert_eq!(cluster.rules("cluster/firewall/rules"), rules);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrower_rule_does_not_stand_in_for_a_rule_without_a_comment() {
+    let cluster = Cluster::start().await;
+    let ssh = json!({"type": "in", "action": "ACCEPT", "dport": "22"});
+    cluster.seed_rules("cluster/firewall/rules", json!([ssh]));
+    let all = cluster.file(
+        "all.yaml",
+        "kind: firewall-rule\nscope: cluster\nconfig:\n  type: in\n  action: ACCEPT\n",
+    );
+
+    cluster.ok(&["apply", "-f", &all]);
+
+    let every_port = json!({"type": "in", "action": "ACCEPT"});
+    assert_eq!(
+        cluster.rules("cluster/firewall/rules"),
+        json!([every_port, ssh])
+    );
+}
