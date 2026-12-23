@@ -532,3 +532,26 @@ async fn guest_commands_go_where_the_guest_is_when_another_node_is_default() {
         json!([ssh])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_finds_a_guest_it_created_earlier_in_the_same_run() {
+    let cluster = Cluster::start().await;
+    let manifests = cluster.file(
+        "guests.yaml",
+        "kind: vm\nvmid: 500\nnode: pve2\nconfig:\n  memory: 512\n\
+         ---\nkind: container\nvmid: 501\nnode: pve2\nconfig:\n  memory: 512\n\
+         ---\nkind: firewall-rule\nscope: vm\ntarget: \"500\"\n\
+         config:\n  type: in\n  action: ACCEPT\n  comment: ssh\n\
+         ---\nkind: firewall-rule\nscope: container\ntarget: \"501\"\n\
+         config:\n  type: in\n  action: DROP\n  comment: ssh\n",
+    );
+
+    cluster.ok(&["apply", "-f", &manifests]);
+
+    for (list, action) in [("qemu/500", "ACCEPT"), ("lxc/501", "DROP")] {
+        assert_eq!(
+            cluster.rules(&format!("nodes/pve2/{list}/firewall/rules")),
+            json!([{"type": "in", "action": action, "comment": "ssh"}])
+        );
+    }
+}

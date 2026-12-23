@@ -1,10 +1,8 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
-use tokio::sync::OnceCell;
 
 use super::Error;
 use super::token::ApiToken;
@@ -21,7 +19,6 @@ pub struct TaskResult {
 pub struct ProxmoxClient {
     client: Client,
     base_url: String,
-    vm_cache: OnceCell<HashMap<u32, String>>,
 }
 
 impl ProxmoxClient {
@@ -45,11 +42,7 @@ impl ProxmoxClient {
             .timeout(Duration::from_secs(30))
             .build()?;
 
-        Ok(Self {
-            client,
-            base_url,
-            vm_cache: OnceCell::new(),
-        })
+        Ok(Self { client, base_url })
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -187,16 +180,13 @@ impl ProxmoxClient {
     // ── VMID-to-node resolution ─────────────────────────────────────
 
     /// Resolves the node name for a given VMID by querying /cluster/resources.
-    /// Results are cached for the lifetime of the client.
+    /// Every call asks again, as a run can create and move guests.
     pub async fn resolve_node(&self, vmid: u32) -> Result<String, Error> {
-        let cache = self
-            .vm_cache
-            .get_or_try_init(|| async { self.build_vm_cache().await })
-            .await?;
-
-        cache
-            .get(&vmid)
-            .cloned()
+        let resources: Vec<ClusterResource> = self.get("/cluster/resources?type=vm").await?;
+        resources
+            .into_iter()
+            .filter(|r| r.vmid == Some(vmid))
+            .find_map(|r| r.node)
             .ok_or_else(|| Error::NotFound(format!("VM {vmid}")))
     }
 
@@ -212,17 +202,6 @@ impl ProxmoxClient {
             (Err(Error::NotFound(_)), Some(node)) => Ok(node.to_string()),
             (found, _) => found,
         }
-    }
-
-    async fn build_vm_cache(&self) -> Result<HashMap<u32, String>, Error> {
-        let resources: Vec<ClusterResource> = self.get("/cluster/resources?type=vm").await?;
-        let mut map = HashMap::new();
-        for r in resources {
-            if let (Some(vmid), Some(node)) = (r.vmid, r.node) {
-                map.insert(vmid, node);
-            }
-        }
-        Ok(map)
     }
 
     // ── Task polling ────────────────────────────────────────────────
