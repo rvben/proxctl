@@ -74,18 +74,29 @@ impl SourcedManifest {
 
 // -- Parsing -----------------------------------------------------------------
 
-/// Parse a YAML string (potentially multi-document) into manifests.
+/// Parse a YAML string (potentially multi-document), or the JSON array that
+/// `export --json` writes, into manifests.
 pub fn parse_yaml(content: &str, file: &str) -> Result<Vec<SourcedManifest>, Error> {
-    let mut manifests = Vec::new();
-    for (i, doc) in serde_yaml::Deserializer::from_str(content).enumerate() {
-        let manifest: Manifest = Manifest::deserialize(doc)
-            .map_err(|e| Error::Config(format!("{file} (doc {}): {e}", i + 1)))?;
-        manifests.push(SourcedManifest {
+    let documents: Vec<Manifest> = if content.trim_start().starts_with('[') {
+        serde_json::from_str(content).map_err(|e| Error::Config(format!("{file}: {e}")))?
+    } else {
+        serde_yaml::Deserializer::from_str(content)
+            .enumerate()
+            .map(|(i, doc)| {
+                Manifest::deserialize(doc)
+                    .map_err(|e| Error::Config(format!("{file} (doc {}): {e}", i + 1)))
+            })
+            .collect::<Result<_, _>>()?
+    };
+    let manifests: Vec<_> = documents
+        .into_iter()
+        .enumerate()
+        .map(|(i, manifest)| SourcedManifest {
             manifest,
             file: file.to_string(),
             doc_index: i + 1,
-        });
-    }
+        })
+        .collect();
     if manifests.is_empty() {
         return Err(Error::Config(format!("{file}: no YAML documents found")));
     }

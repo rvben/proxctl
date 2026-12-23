@@ -270,6 +270,13 @@ fn enrich_v0_3(schema: &mut Value) {
             object.insert("media_type".into(), json!("text/plain"));
             continue;
         }
+        if name.starts_with("export ") {
+            // A manifest file rather than a report: YAML also when piped.
+            object.remove("output_fields");
+            object.insert("output_kind".into(), json!("opaque"));
+            object.insert("media_type".into(), json!("application/yaml"));
+            continue;
+        }
         let list = name.ends_with(" list") || matches!(name.as_str(), "capabilities");
         object.insert(
             "cardinality".into(),
@@ -1132,28 +1139,9 @@ fn build_metadata() -> HashMap<&'static str, CommandMeta> {
     ]);
 
     // ── Export ────────────────────────────────────────────────────────────────
-    meta!("export vm", output_fields: vec![
-        field("kind",   "string", "Resource kind: 'Vm'"),
-        field("name",   "string", "VM name"),
-        field("vmid",   "integer", "VM identifier"),
-        field("node",   "string", "Node the VM is on"),
-        field("state",  "string", "Current VM power state"),
-        field("config", "object", "Full VM configuration as an object"),
-    ]);
-    meta!("export container", output_fields: vec![
-        field("kind",   "string", "Resource kind: 'Container'"),
-        field("name",   "string", "Container hostname"),
-        field("vmid",   "integer", "Container identifier"),
-        field("node",   "string", "Node the container is on"),
-        field("state",  "string", "Current container power state"),
-        field("config", "object", "Full container configuration as an object"),
-    ]);
-    meta!("export firewall", output_fields: vec![
-        field("kind",   "string", "Resource kind: 'Firewall'"),
-        field("scope",  "string", "Firewall scope: cluster, node, vm, or container"),
-        field("target", "string", "Target identifier (node name or VMID)"),
-        field("config", "object", "Firewall rules and options as an object"),
-    ]);
+    meta!("export vm", output_fields: vec![]);
+    meta!("export container", output_fields: vec![]);
+    meta!("export firewall", output_fields: vec![]);
 
     // ── API passthrough ───────────────────────────────────────────────────────
     // Output is freeform passthrough from the Proxmox API; cannot describe statically.

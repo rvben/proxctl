@@ -70,6 +70,9 @@ proxctl export container --all > containers.yaml
 proxctl export firewall cluster > firewall.yaml
 ```
 
+Exports are YAML, also when redirected. `--json` writes a JSON array instead,
+which `apply -f` accepts too.
+
 ### Apply desired state
 
 ```yaml

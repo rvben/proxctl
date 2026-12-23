@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::api::Error;
 use crate::api::client::ProxmoxClient;
 use crate::commands::apply::manifest::{DesiredState, FirewallScope, ResourceKind};
-use crate::output::OutputConfig;
+use crate::output::{OutputConfig, OutputFormat};
 
 // -- Exportable manifest (wraps Manifest for serialization control) ----------
 
@@ -136,10 +136,9 @@ pub enum ExportCommand {
 
 pub async fn run(
     client: &ProxmoxClient,
-    _output: OutputConfig,
+    output: OutputConfig,
     cmd: ExportCommand,
     global_node: Option<&str>,
-    json_explicit: bool,
 ) -> Result<(), Error> {
     let manifests = match cmd {
         ExportCommand::Vm {
@@ -179,11 +178,9 @@ pub async fn run(
         } => export_firewall(client, &scope, target.as_deref(), global_node, full).await?,
     };
 
-    if manifests.is_empty() {
-        return Ok(());
-    }
-
-    if json_explicit {
+    // An export is a manifest file to feed back to `apply`, so it is YAML even
+    // when stdout is redirected. JSON has to be asked for.
+    if output.format == OutputFormat::Json {
         println!(
             "{}",
             serde_json::to_string_pretty(&manifests).expect("serialize")

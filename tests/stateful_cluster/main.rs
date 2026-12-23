@@ -349,17 +349,27 @@ async fn exported_manifests_restore_what_was_changed() {
     cluster.seed_rules("nodes/pve2/firewall/rules", json!([rule]));
     let original = cluster.guests();
 
-    // Text output is YAML.
+    // Redirected stdout, as in `export ... > file.yaml`.
     let files = [
         ("vm.yaml", vec!["vm", "--all", "--include-state"]),
         ("ct.yaml", vec!["container", "cache", "--include-state"]),
         ("fw.yaml", vec!["firewall", "node", "pve2"]),
     ]
     .map(|(name, what)| {
-        let mut args = vec!["-o", "text", "export"];
+        let mut args = vec!["export"];
         args.extend(what);
         cluster.file(name, &cluster.ok(&args))
     });
+
+    let writes = cluster.writes();
+    for file in &files {
+        cluster.ok(&["apply", "-f", file]);
+    }
+    assert_eq!(
+        cluster.writes(),
+        writes,
+        "an unchanged export changes nothing"
+    );
 
     cluster.drift(|guests| {
         for g in guests {
@@ -413,4 +423,37 @@ async fn direct_commands_act_on_the_guest_they_name() {
 
     cluster.ok(&["--yes", "vm", "destroy", "101"]);
     assert_eq!(cluster.guests(), [other]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_export_is_asked_for_and_applies() {
+    let cluster = with_sources().await;
+    let rule = json!({"type": "in", "action": "ACCEPT", "comment": "metrics"});
+    cluster.seed_rules("cluster/firewall/rules", json!([rule]));
+
+    for flags in [&["--json"][..], &["-o", "json"]] {
+        for what in [&["vm", "--all"][..], &["firewall", "cluster"]] {
+            let mut args = flags.to_vec();
+            args.push("export");
+            args.extend(what);
+            let exported = cluster.ok(&args);
+            let parsed: Value = serde_json::from_str(&exported).expect("JSON export");
+            assert_eq!(parsed.as_array().map(Vec::len), Some(1));
+            let file = cluster.file("export.json", &exported);
+            cluster.ok(&["apply", "-f", &file]);
+        }
+    }
+
+    let text = cluster.ok(&["-o", "text", "export", "vm", "100"]);
+    assert!(text.starts_with("kind: vm\n"), "{text}");
+    assert_eq!(cluster.writes(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_json_export_is_an_empty_array() {
+    let cluster = Cluster::start().await;
+
+    let exported = cluster.ok(&["--json", "export", "vm", "--all"]);
+
+    assert_eq!(exported.trim(), "[]");
 }

@@ -952,14 +952,7 @@ async fn main() {
             proxctl::commands::apply::run(&client, output, cmd, cli.node.as_deref()).await
         }
         Command::Export(cmd) => {
-            proxctl::commands::export::run(
-                &client,
-                output,
-                cmd,
-                cli.node.as_deref(),
-                output.is_json(),
-            )
-            .await
+            proxctl::commands::export::run(&client, output, cmd, cli.node.as_deref()).await
         }
 
         // Already handled above
