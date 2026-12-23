@@ -759,3 +759,40 @@ async fn a_restore_that_stops_on_a_refused_rule_can_be_finished() {
         json!([first, second, last])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_written_without_enable_is_not_added_twice() {
+    let cluster = Cluster::start().await;
+    let rule = json!({"type": "in", "action": "ACCEPT", "dport": "80"});
+    let file = manifests(&cluster, "plain.yaml", std::slice::from_ref(&rule));
+    cluster.ok(&["apply", "-f", &file]);
+    let writes = cluster.writes();
+
+    cluster.ok(&["apply", "-f", &file]);
+
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+
+    // Enabling it elsewhere does not make it a different rule either.
+    let enabled = json!([{"type": "in", "action": "ACCEPT", "dport": "80", "enable": "1"}]);
+    cluster.seed_rules("cluster/firewall/rules", enabled.clone());
+    cluster.ok(&["apply", "-f", &file]);
+
+    assert_eq!(cluster.writes(), writes);
+    assert_eq!(cluster.rules("cluster/firewall/rules"), enabled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_that_says_enable_takes_the_rule_in_that_state() {
+    let cluster = Cluster::start().await;
+    let off = json!({"type": "in", "action": "ACCEPT", "dport": "80", "enable": "0"});
+    let on = json!({"type": "in", "action": "ACCEPT", "dport": "80", "enable": "1"});
+    let rules = json!([on, off]);
+    cluster.seed_rules("cluster/firewall/rules", rules.clone());
+    let unspecified = json!({"type": "in", "action": "ACCEPT", "dport": "80"});
+    let file = manifests(&cluster, "both.yaml", &[unspecified, on.clone()]);
+
+    cluster.ok(&["apply", "-f", &file]);
+
+    assert_eq!(cluster.writes(), Vec::<String>::new());
+    assert_eq!(cluster.rules("cluster/firewall/rules"), rules);
+}

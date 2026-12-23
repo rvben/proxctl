@@ -208,15 +208,27 @@ pub fn match_rules(
     // Rules that are already there as written need no key to match them. They
     // are taken first, so that no other entry can claim them.
     let mut claimed = vec![false; rules.len()];
-    let identical: Vec<Option<usize>> = desired
-        .iter()
-        .map(|desired| {
-            let index =
-                (0..rules.len()).find(|&i| !claimed[i] && rule_config(&rules[i]) == *desired)?;
-            claimed[index] = true;
-            Some(index)
-        })
-        .collect();
+    // Every listed rule says whether it is enabled, which a manifest may leave
+    // open. Entries are matched exactly first, so that an open one does not take
+    // the rule another entry describes in full.
+    let mut identical: Vec<Option<usize>> = vec![None; desired.len()];
+    for any_enable in [false, true] {
+        for (desired, found) in desired.iter().zip(&mut identical) {
+            if found.is_some() {
+                continue;
+            }
+            *found = (0..rules.len()).find(|&i| {
+                let mut listed = rule_config(&rules[i]);
+                if any_enable && !desired.contains_key("enable") {
+                    listed.remove("enable");
+                }
+                !claimed[i] && listed == *desired
+            });
+            if let Some(index) = *found {
+                claimed[index] = true;
+            }
+        }
+    }
 
     desired
         .iter()
