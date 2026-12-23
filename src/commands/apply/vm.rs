@@ -195,7 +195,7 @@ impl Reconciler for VmReconciler {
                     }
                 };
 
-                let next_id: u32 = client.get("/cluster/nextid").await?;
+                let next_id = client.next_vmid().await?;
                 let mut api_params: Vec<(String, String)> =
                     vec![("vmid".to_string(), next_id.to_string())];
                 if let Some(name) = &manifest.name {
@@ -275,7 +275,7 @@ impl Reconciler for VmReconciler {
                     }
                 };
 
-                let next_id: u32 = client.get("/cluster/nextid").await?;
+                let next_id = client.next_vmid().await?;
                 let mut api_params: Vec<(String, String)> =
                     vec![("vmid".to_string(), next_id.to_string())];
                 if let Some(name) = &manifest.name {

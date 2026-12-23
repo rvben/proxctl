@@ -133,7 +133,7 @@ pub async fn create(
     };
 
     // Get next free VMID
-    let next_id: u32 = client.get("/cluster/nextid").await?;
+    let next_id = client.next_vmid().await?;
 
     let mut params: Vec<(String, String)> = vec![
         ("vmid".to_string(), next_id.to_string()),

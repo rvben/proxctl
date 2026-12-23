@@ -1,0 +1,312 @@
+//! A Proxmox VE cluster that remembers what it was told.
+//!
+//! It holds guests: a write changes them and later reads
+//! show the result, so a test can run several commands and check where the
+//! cluster ended up. Routes, parameter names and the `{"data": ...}` envelope
+//! follow the Proxmox VE API viewer, except that `cluster/nextid` answers
+//! with a string, as Proxmox VE 9.1.5 does where the viewer declares an
+//! integer. None of the following has been checked
+//! against a real cluster:
+//!
+//! - `pve1` is listed first by `/nodes`.
+//! - A guest addressed on the wrong node or as the wrong type gets a 500.
+//! - A config PUT merges the parameters it is given.
+//! - Tasks and power changes finish before the request is answered.
+//! - A repeated form parameter keeps its last value.
+
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{Map, Value, json};
+use wiremock::matchers::any;
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+const TOKEN: &str = "root@pam!test=00000000-0000-4000-8000-000000000000";
+const NODES: [&str; 2] = ["pve1", "pve2"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guest {
+    pub vmid: u32,
+    pub node: String,
+    /// `qemu` or `lxc`.
+    pub kind: String,
+    pub status: String,
+    pub config: Map<String, Value>,
+    /// Power actions received, in order.
+    pub power: Vec<String>,
+}
+
+pub fn guest(vmid: u32, node: &str, kind: &str, status: &str, config: Value) -> Guest {
+    Guest {
+        vmid,
+        node: node.into(),
+        kind: kind.into(),
+        status: status.into(),
+        config: config.as_object().expect("config object").clone(),
+        power: Vec::new(),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    guests: Vec<Guest>,
+    /// Every request that was not a GET, as `METHOD path`.
+    writes: Vec<String>,
+    /// Requests for routes the twin does not implement.
+    unhandled: Vec<String>,
+}
+
+pub struct Cluster {
+    server: MockServer,
+    state: Arc<Mutex<State>>,
+    home: tempfile::TempDir,
+}
+
+impl Cluster {
+    pub async fn start() -> Self {
+        let state = Arc::new(Mutex::new(State::default()));
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(Handler(state.clone()))
+            .mount(&server)
+            .await;
+        Self {
+            server,
+            state,
+            home: tempfile::tempdir().expect("temporary home"),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("twin state")
+    }
+
+    pub fn seed(&self, guest: Guest) {
+        self.state().guests.push(guest);
+    }
+
+    pub fn guests(&self) -> Vec<Guest> {
+        self.state().guests.clone()
+    }
+
+    pub fn writes(&self) -> Vec<String> {
+        self.state().writes.clone()
+    }
+
+    /// Write a manifest into the isolated home and return its path.
+    pub fn file(&self, name: &str, content: &str) -> String {
+        let path = self.home.path().join(name);
+        std::fs::write(&path, content).expect("write manifest");
+        path.to_str().expect("utf-8 path").to_string()
+    }
+
+    /// Run the real binary against this cluster, isolated from the
+    /// developer's own configuration and credentials.
+    fn run(&self, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_proxctl"));
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("PROXMOX_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .env("APPDATA", self.home.path())
+            .args(["--host", &self.server.uri(), "--token", TOKEN])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the proxctl binary");
+        let unhandled = self.state().unhandled.clone();
+        assert!(
+            unhandled.is_empty(),
+            "`{}` used routes the twin does not implement: {unhandled:?}",
+            args.join(" ")
+        );
+        output
+    }
+
+    /// Run a command that must succeed and return what it printed.
+    pub fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "`{}`: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("utf-8 output")
+    }
+}
+
+struct Handler(Arc<Mutex<State>>);
+
+impl Respond for Handler {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut state = self.0.lock().expect("twin state");
+        let method = request.method.as_str();
+        let path = request.url.path();
+        if method != "GET" {
+            state.writes.push(format!("{method} {path}"));
+        }
+        let expected = format!("PVEAPIToken={TOKEN}");
+        if request.headers.get("authorization").map(|v| v.as_bytes()) != Some(expected.as_bytes()) {
+            return ResponseTemplate::new(401);
+        }
+        // A form body is encoded like a query string.
+        let mut form = request.url.clone();
+        form.set_query(Some(&String::from_utf8_lossy(&request.body)));
+        let params: Map<String, Value> = form
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), Value::String(v.into_owned())))
+            .collect();
+        let route = path.strip_prefix("/api2/json/").unwrap_or_default();
+        match state.route(method, route, params) {
+            Some(Ok(data)) => ResponseTemplate::new(200).set_body_json(json!({"data": data})),
+            Some(Err(message)) => ResponseTemplate::new(500).set_body_string(message),
+            None => {
+                state.unhandled.push(format!("{method} {path}"));
+                ResponseTemplate::new(501)
+            }
+        }
+    }
+}
+
+type Answer = Option<Result<Value, String>>;
+
+impl State {
+    fn route(&mut self, method: &str, route: &str, params: Map<String, Value>) -> Answer {
+        let parts: Vec<&str> = route.split('/').collect();
+        match (method, parts.as_slice()) {
+            ("GET", ["cluster", "resources"]) => Some(Ok(self.resources())),
+            ("GET", ["cluster", "nextid"]) => {
+                let free = (100..).find(|id| self.guests.iter().all(|g| g.vmid != *id));
+                Some(Ok(json!(free.expect("free vmid").to_string())))
+            }
+            ("GET", ["nodes"]) => Some(Ok(json!(
+                NODES.map(|n| json!({"node": n, "status": "online"}))
+            ))),
+            ("GET", ["nodes", _, "tasks", _, "status"]) => {
+                Some(Ok(json!({"status": "stopped", "exitstatus": "OK"})))
+            }
+            (_, ["nodes", node, kind @ ("qemu" | "lxc")]) if method == "POST" => {
+                Some(self.create(node, kind, params))
+            }
+            ("POST", ["nodes", node, kind @ ("qemu" | "lxc"), vmid, "clone"]) => {
+                Some(self.clone_guest(node, kind, vmid.parse().ok()?, params))
+            }
+            (_, ["nodes", node, kind @ ("qemu" | "lxc"), vmid, rest @ ..]) => {
+                let vmid: u32 = vmid.parse().ok()?;
+                let index = self
+                    .guests
+                    .iter()
+                    .position(|g| g.vmid == vmid && g.node == *node && g.kind == *kind);
+                let Some(index) = index else {
+                    return Some(Err(format!(
+                        "Configuration file '{node}/{kind}/{vmid}' does not exist"
+                    )));
+                };
+                self.guest(method, index, rest, params)
+            }
+            _ => None,
+        }
+    }
+
+    fn resources(&self) -> Value {
+        self.guests
+            .iter()
+            .map(|g| {
+                let key = if g.kind == "qemu" { "name" } else { "hostname" };
+                json!({
+                    "id": format!("{}/{}", g.kind, g.vmid),
+                    "type": g.kind,
+                    "vmid": g.vmid,
+                    "node": g.node,
+                    "name": g.config.get(key),
+                    "status": g.status,
+                })
+            })
+            .collect()
+    }
+
+    fn create(
+        &mut self,
+        node: &str,
+        kind: &str,
+        mut params: Map<String, Value>,
+    ) -> Result<Value, String> {
+        let vmid: u32 = params
+            .remove("vmid")
+            .and_then(|v| v.as_str().and_then(|s| s.parse().ok()))
+            .ok_or("vmid: property is missing")?;
+        if !NODES.contains(&node) || self.guests.iter().any(|g| g.vmid == vmid) {
+            return Err(format!("unable to create VM {vmid} on {node}"));
+        }
+        self.guests
+            .push(guest(vmid, node, kind, "stopped", Value::Object(params)));
+        Ok(upid(node, "create", vmid))
+    }
+
+    fn clone_guest(
+        &mut self,
+        node: &str,
+        kind: &str,
+        source: u32,
+        mut params: Map<String, Value>,
+    ) -> Result<Value, String> {
+        let found = self
+            .guests
+            .iter()
+            .find(|g| g.vmid == source && g.node == node && g.kind == kind);
+        let mut config = found.ok_or("source does not exist")?.config.clone();
+        let newid = params.remove("newid").ok_or("newid: property is missing")?;
+        let target = params.remove("target");
+        let target = target.as_ref().and_then(Value::as_str).unwrap_or(node);
+        params.remove("full");
+        config.extend(params);
+        config.insert("vmid".into(), newid);
+        self.create(target, kind, config)
+    }
+
+    fn guest(
+        &mut self,
+        method: &str,
+        index: usize,
+        rest: &[&str],
+        params: Map<String, Value>,
+    ) -> Answer {
+        let guest = &mut self.guests[index];
+        let data = match (method, rest) {
+            ("GET", ["config"]) => {
+                let mut config = guest.config.clone();
+                config.insert("digest".into(), json!("0".repeat(40)));
+                Value::Object(config)
+            }
+            ("PUT", ["config"]) => {
+                guest.config.extend(params);
+                Value::Null
+            }
+            ("GET", ["status", "current"]) => json!({"status": guest.status, "vmid": guest.vmid}),
+            ("POST", ["status", action @ ("start" | "stop" | "shutdown")]) => {
+                let running = *action == "start";
+                guest.status = if running { "running" } else { "stopped" }.into();
+                guest.power.push(action.to_string());
+                upid(&guest.node, action, guest.vmid)
+            }
+            ("DELETE", []) => {
+                let gone = self.guests.remove(index);
+                upid(&gone.node, "destroy", gone.vmid)
+            }
+            _ => return None,
+        };
+        Some(Ok(data))
+    }
+}
+
+fn upid(node: &str, task: &str, vmid: u32) -> Value {
+    json!(format!(
+        "UPID:{node}:00000001:00000001:00000001:{task}:{vmid}:root@pam!test:"
+    ))
+}

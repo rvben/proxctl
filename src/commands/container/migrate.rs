@@ -18,7 +18,7 @@ pub async fn clone(
 ) -> Result<(), Error> {
     let node = client.resolve_node_for_vmid(vmid, node_override).await?;
 
-    let new_vmid: u32 = client.get("/cluster/nextid").await?;
+    let new_vmid = client.next_vmid().await?;
 
     let mut params: Vec<(String, String)> = vec![("newid".to_string(), new_vmid.to_string())];
     if let Some(h) = hostname {

@@ -310,6 +310,18 @@ impl ProxmoxClient {
         self.get("/nodes").await
     }
 
+    /// The next free VMID. Proxmox VE answers with a string such as `"102"`,
+    /// although its API schema declares an integer, so both are accepted.
+    pub async fn next_vmid(&self) -> Result<u32, Error> {
+        let id: serde_json::Value = self.get("/cluster/nextid").await?;
+        match &id {
+            serde_json::Value::String(s) => s.parse().ok(),
+            serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+            _ => None,
+        }
+        .ok_or_else(|| Error::Other(format!("cluster/nextid returned no usable VMID: {id}")))
+    }
+
     pub async fn get_cluster_resources(
         &self,
         resource_type: Option<&str>,
@@ -345,6 +357,31 @@ fn normalize_base_url(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn next_vmid_reads_a_string_or_a_number_and_nothing_else() {
+        use serde_json::json;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for (data, want) in [
+            (json!("102"), Some(102)),
+            (json!(102), Some(102)),
+            (json!(""), None),
+            (json!(null), None),
+            (json!(4_294_967_296_u64), None),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path("/api2/json/cluster/nextid"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": data})))
+                .mount(&server)
+                .await;
+            let token = "root@pam!test=secret".parse().expect("token");
+            let client = ProxmoxClient::new(&server.uri(), token, false).expect("client");
+
+            assert_eq!(client.next_vmid().await.ok(), want, "data: {data}");
+        }
+    }
 
     #[test]
     fn parse_upid_node_valid() {
