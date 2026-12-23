@@ -406,6 +406,10 @@ impl State {
                 if !params.contains_key("type") || !params.contains_key("action") {
                     return Some(Err("type and action are required".into()));
                 }
+                let direction = params.get("type").and_then(Value::as_str);
+                if !matches!(direction, Some("in" | "out" | "group")) {
+                    return Some(Err("type: value is not in the enumeration".into()));
+                }
                 // Like the server: a new rule goes on top whatever `pos` says,
                 // and is disabled unless the request enables it.
                 let mut rule = params;

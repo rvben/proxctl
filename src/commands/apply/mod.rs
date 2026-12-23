@@ -301,11 +301,24 @@ async fn process_rule_list(
         ));
     }
 
-    for (index, sm, action, done) in creates {
+    // The server puts every new rule on top, so the last one is created first
+    // and the new rules end up in manifest order. After a refused rule the
+    // earlier ones are left out: created now, they would end up below it once
+    // it is fixed.
+    let mut refused: Option<String> = None;
+    for (index, sm, action, done) in creates.into_iter().rev() {
         let reconciler::ReconcileAction::Create { params } = &action else {
             continue;
         };
-        let created = FirewallReconciler::create(client, &path, params).await;
+        let created = match &refused {
+            Some(label) => Err(Error::Other(format!(
+                "not created: {label} comes after this rule and failed"
+            ))),
+            None => FirewallReconciler::create(client, &path, params).await,
+        };
+        if created.is_err() && refused.is_none() {
+            refused = Some(sm.label());
+        }
         results.push((
             index,
             created.map(|()| done).map_err(|e| failed(sm, &action, &e)),

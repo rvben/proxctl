@@ -687,3 +687,75 @@ async fn a_shared_comment_does_not_say_which_rule_to_update() {
     assert!(stderr.contains("comment 'web'"), "{stderr}");
     assert_eq!(cluster.writes(), Vec::<String>::new());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_ruleset_keeps_its_order() {
+    let cluster = Cluster::start().await;
+    let drop = json!({"type": "in", "action": "DROP", "enable": "1"});
+    let rules = json!([web_rule("80"), web_rule("443"), drop]);
+    cluster.seed_rules("cluster/firewall/rules", rules.clone());
+    let exported = cluster.file(
+        "rules.yaml",
+        &cluster.ok(&["export", "firewall", "cluster"]),
+    );
+    cluster.seed_rules("cluster/firewall/rules", json!([]));
+
+    cluster.ok(&["apply", "-f", &exported]);
+
+    assert_eq!(cluster.rules("cluster/firewall/rules"), rules);
+    let writes = cluster.writes();
+    cluster.ok(&["apply", "-f", &exported]);
+    assert_eq!(cluster.writes(), writes, "a second apply changes nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_that_are_not_in_the_files_keep_their_order() {
+    let cluster = Cluster::start().await;
+    let file = manifests(&cluster, "new.yaml", &[web_rule("80"), web_rule("443")]);
+    cluster.seed_rules(
+        "cluster/firewall/rules",
+        json!([{"type": "in", "action": "DROP", "dport": "1", "enable": "1"},
+               {"type": "in", "action": "DROP", "dport": "2", "enable": "1"}]),
+    );
+
+    cluster.ok(&["apply", "-f", &file]);
+
+    assert_eq!(
+        cluster.rules("cluster/firewall/rules"),
+        json!([web_rule("80"), web_rule("443"),
+               {"type": "in", "action": "DROP", "dport": "1", "enable": "1"},
+               {"type": "in", "action": "DROP", "dport": "2", "enable": "1"}])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_that_stops_on_a_refused_rule_can_be_finished() {
+    let cluster = Cluster::start().await;
+    let first = json!({"type": "in", "action": "ACCEPT", "dport": "80", "enable": "1"});
+    let refused = json!({"type": "inbound", "action": "ACCEPT", "dport": "443", "enable": "1"});
+    let last = json!({"type": "in", "action": "DROP", "enable": "1"});
+    let broken = manifests(
+        &cluster,
+        "broken.yaml",
+        &[first.clone(), refused, last.clone()],
+    );
+
+    let stderr = cluster.fails(&["-o", "text", "apply", "-f", &broken]);
+
+    assert_eq!(cluster.rules("cluster/firewall/rules"), json!([last]));
+    assert!(stderr.contains("not created"), "{stderr}");
+
+    let mut second = first.clone();
+    second["dport"] = "443".into();
+    let fixed = manifests(
+        &cluster,
+        "fixed.yaml",
+        &[first.clone(), second.clone(), last.clone()],
+    );
+    cluster.ok(&["apply", "-f", &fixed]);
+
+    assert_eq!(
+        cluster.rules("cluster/firewall/rules"),
+        json!([first, second, last])
+    );
+}
