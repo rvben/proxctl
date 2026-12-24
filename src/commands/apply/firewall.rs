@@ -288,6 +288,101 @@ fn rule_with_comment(
     }
 }
 
+/// Warnings about where the new rules of one list end up. `creates` are the
+/// settings of the rules to create, in manifest order; `existing` the listed
+/// rules as they will be once the updates are done.
+pub fn order_warnings(
+    creates: &[&HashMap<String, String>],
+    existing: &[HashMap<String, String>],
+    dry_run: bool,
+) -> Vec<String> {
+    let creates: Vec<_> = creates.iter().copied().filter(|r| enabled(r)).collect();
+    let mut warnings = Vec::new();
+
+    // Every new rule lands above every existing one, and the first match wins.
+    let overrides = creates.iter().any(|new| {
+        existing
+            .iter()
+            .filter(|old| enabled(old))
+            .any(|old| conflict(new, old))
+    });
+    if overrides {
+        let are = if dry_run { "would be" } else { "are" };
+        warnings.push(format!(
+            "new rules {are} placed above existing rules and can override them, because the first matching rule applies. Check the order of the list."
+        ));
+    }
+
+    // Rules are created from the last one up.
+    let gap = creates.iter().enumerate().any(|(index, above)| {
+        (is_group(above) || action(above) == Some("ACCEPT"))
+            && creates[index + 1..].iter().any(|below| {
+                matches!(action(below), Some("DROP" | "REJECT"))
+                    && !is_group(below)
+                    && same_direction(above, below)
+            })
+    });
+    if gap {
+        let (is, stays) = if dry_run {
+            ("would be", "would stay")
+        } else {
+            ("is", "stays")
+        };
+        warnings.push(format!(
+            "a DROP or REJECT rule {is} created before the rules that belong above it, so it is briefly in force without them, and {stays} so if the run is interrupted. To avoid that, disable the firewall for this scope during the restore; after an interruption, run apply again."
+        ));
+    }
+
+    warnings
+}
+
+/// A rule without `enable` is disabled.
+fn enabled(rule: &HashMap<String, String>) -> bool {
+    rule.get("enable")
+        .is_some_and(|e| !matches!(e.as_str(), "0" | "false"))
+}
+
+fn action(rule: &HashMap<String, String>) -> Option<&str> {
+    rule.get("action").map(String::as_str)
+}
+
+/// A rule that applies a security group, which `action` then names.
+fn is_group(rule: &HashMap<String, String>) -> bool {
+    rule.get("type").is_some_and(|t| t == "group")
+}
+
+/// A security group may hold rules for both directions.
+fn same_direction(a: &HashMap<String, String>, b: &HashMap<String, String>) -> bool {
+    is_group(a) || is_group(b) || a.get("type") == b.get("type")
+}
+
+/// Whether swapping two rules can change what happens to a connection.
+fn conflict(a: &HashMap<String, String>, b: &HashMap<String, String>) -> bool {
+    if is_group(a) || is_group(b) {
+        !(is_group(a) && is_group(b) && action(a) == action(b))
+    } else {
+        same_direction(a, b) && action(a) != action(b)
+    }
+}
+
+/// The settings of the listed rules, with those in `changes` applied by position.
+pub fn listed_after(
+    rules: &[serde_json::Value],
+    changes: &[(u32, &[ConfigChange])],
+) -> Vec<HashMap<String, String>> {
+    rules
+        .iter()
+        .map(|rule| {
+            let mut config = rule_config(rule);
+            let position = rule_position(rule);
+            for (_, changes) in changes.iter().filter(|(pos, _)| Some(*pos) == position) {
+                config.extend(changes.iter().map(|c| (c.key.clone(), c.new.clone())));
+            }
+            config
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::manifest::ResourceKind;

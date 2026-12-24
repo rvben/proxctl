@@ -1136,6 +1136,7 @@ fn build_metadata() -> HashMap<&'static str, CommandMeta> {
         field("changes", "array",  "List of changed field names (present when action is updated)"),
         field("status",  "string", "Apply outcome status string"),
         field("error",   "string", "Error message if the resource failed to reconcile"),
+        field("warnings", "array", "Firewall rule-order warnings for a rule list, on the first result of that list; absent when there are none. Also printed to stderr"),
     ]);
 
     // ── Export ────────────────────────────────────────────────────────────────

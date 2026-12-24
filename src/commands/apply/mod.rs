@@ -11,7 +11,7 @@ use crate::api::Error;
 use crate::api::client::ProxmoxClient;
 use crate::output::OutputConfig;
 
-use firewall::{FirewallReconciler, match_rules};
+use firewall::{FirewallReconciler, listed_after, match_rules, order_warnings};
 use manifest::{FirewallScope, SourcedManifest, load_manifests, validate_all};
 use reconciler::{AnyReconciler, Reconciler, reconciler_for_kind};
 
@@ -257,8 +257,7 @@ async fn process_rule_list(
 
     let manifests: Vec<&manifest::Manifest> = group.iter().map(|(_, sm)| &sm.manifest).collect();
     let mut results = Vec::new();
-    let mut updates = Vec::new();
-    let mut creates = Vec::new();
+    let mut planned = Vec::new();
     for (&(index, sm), current) in group.iter().zip(match_rules(&manifests, &rules)) {
         let current = match current {
             Ok(current) => current,
@@ -272,12 +271,24 @@ async fn process_rule_list(
         if !output.is_json() {
             diff::format_diff(sm, &action, None);
         }
+        let position = current.and_then(|c| c.position);
+        planned.push((index, sm, action, position));
+    }
+
+    // Said before anything is written.
+    let warnings = list_warnings(&group[0].1.manifest, &rules, &planned, cmd.dry_run);
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    let mut updates = Vec::new();
+    let mut creates = Vec::new();
+    for (index, sm, action, position) in planned {
         let status = if cmd.dry_run { "planned" } else { "ok" };
         let done = diff::result_json(sm, &action, None, status, None);
         match &action {
             _ if cmd.dry_run => results.push((index, Ok(done))),
             reconciler::ReconcileAction::Update { .. } => {
-                let position = current.and_then(|c| c.position);
                 updates.push((index, sm, action, done, position));
             }
             reconciler::ReconcileAction::Create { .. } => {
@@ -325,5 +336,52 @@ async fn process_rule_list(
         ));
     }
 
+    // Warnings concern the list, so they go on its first result.
+    if !warnings.is_empty() {
+        for (index, result) in &mut results {
+            if *index == group[0].0 {
+                let (Ok(json) | Err(json)) = result;
+                json["warnings"] = serde_json::json!(warnings);
+            }
+        }
+    }
+
     results
+}
+
+/// The order warnings for one rule list, each naming the list.
+fn list_warnings(
+    manifest: &manifest::Manifest,
+    rules: &[serde_json::Value],
+    planned: &[(
+        usize,
+        &SourcedManifest,
+        reconciler::ReconcileAction,
+        Option<u32>,
+    )],
+    dry_run: bool,
+) -> Vec<String> {
+    let mut creates = Vec::new();
+    let mut changes = Vec::new();
+    for (_, _, action, position) in planned {
+        match action {
+            reconciler::ReconcileAction::Create { params } => creates.push(params),
+            reconciler::ReconcileAction::Update { changes: changed } => {
+                changes.extend(position.map(|pos| (pos, changed.as_slice())));
+            }
+            _ => {}
+        }
+    }
+
+    let target = manifest.target.as_deref().unwrap_or_default();
+    let list = match manifest.scope {
+        Some(FirewallScope::Node) => format!("firewall of node {target}"),
+        Some(FirewallScope::Vm) => format!("firewall of VM {target}"),
+        Some(FirewallScope::Container) => format!("firewall of container {target}"),
+        _ => "cluster firewall".to_string(),
+    };
+    order_warnings(&creates, &listed_after(rules, &changes), dry_run)
+        .into_iter()
+        .map(|warning| format!("{list}: {warning}"))
+        .collect()
 }

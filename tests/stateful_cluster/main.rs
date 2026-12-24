@@ -796,3 +796,210 @@ async fn an_entry_that_says_enable_takes_the_rule_in_that_state() {
     assert_eq!(cluster.writes(), Vec::<String>::new());
     assert_eq!(cluster.rules("cluster/firewall/rules"), rules);
 }
+
+/// An inbound rule without a comment, on a port of its own.
+fn inbound(action: &str, port: &str, enable: Option<&str>) -> Value {
+    let mut rule = json!({"type": "in", "action": action, "dport": port});
+    if let Some(enable) = enable {
+        rule["enable"] = enable.into();
+    }
+    rule
+}
+
+/// The warnings of an apply, checked to read the same on stderr and in the JSON
+/// results, in text and JSON mode.
+fn warnings(cluster: &Cluster, file: &str, dry_run: bool) -> Vec<String> {
+    let mut args = vec!["apply", "-f", file];
+    if dry_run {
+        args.push("--dry-run");
+    }
+    let (stdout, stderr) = cluster.ok_with_stderr(&args);
+    let results: Vec<Value> = serde_json::from_str(&stdout).expect("JSON results");
+    let listed: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.get("warnings"))
+        .flat_map(|w| w.as_array().expect("warning list"))
+        .map(|w| w.as_str().expect("warning text").to_string())
+        .collect();
+    let printed: Vec<String> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("warning: "))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(listed, printed, "{stderr}");
+    listed
+}
+
+/// Dry-run and then apply `new` to a list holding `existing`.
+async fn warnings_for(existing: &[Value], new: &[Value]) -> (Vec<String>, Vec<String>) {
+    let cluster = Cluster::start().await;
+    cluster.seed_rules("cluster/firewall/rules", json!(existing));
+    let file = manifests(&cluster, "rules.yaml", new);
+    let planned = warnings(&cluster, &file, true);
+    assert_eq!(cluster.writes(), Vec::<String>::new());
+    let applied = warnings(&cluster, &file, false);
+    (planned, applied)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_rules_that_can_override_existing_ones_are_warned_about() {
+    let on = Some("1");
+    let group = json!({"type": "group", "action": "web", "enable": "1"});
+    let cases = [
+        (vec![inbound("ACCEPT", "22", on)], inbound("DROP", "22", on)),
+        (vec![inbound("DROP", "22", on)], inbound("ACCEPT", "22", on)),
+        (vec![inbound("REJECT", "22", on)], inbound("DROP", "22", on)),
+        (
+            vec![group.clone()],
+            json!({"type": "out", "action": "ACCEPT", "enable": "1"}),
+        ),
+        (vec![inbound("ACCEPT", "22", on)], group.clone()),
+    ];
+    for (existing, new) in cases {
+        // Two such rules are still one warning.
+        let mut second = new.clone();
+        second["log"] = "info".into();
+
+        let (planned, applied) = warnings_for(&existing, &[new.clone(), second]).await;
+
+        assert_eq!(planned.len(), 1, "{existing:?} {new}: {planned:?}");
+        assert!(planned[0].starts_with("cluster firewall: "), "{planned:?}");
+        assert!(planned[0].contains("would be placed above"), "{planned:?}");
+        assert_eq!(applied.len(), 1, "{existing:?} {new}: {applied:?}");
+        assert!(applied[0].contains("are placed above"), "{applied:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_rules_that_cannot_change_an_outcome_are_not_warned_about() {
+    let on = Some("1");
+    let accept = inbound("ACCEPT", "22", on);
+    let drop = inbound("DROP", "22", on);
+    let group = json!({"type": "group", "action": "web", "enable": "1"});
+    let outbound = json!({"type": "out", "action": "DROP", "enable": "1"});
+    let cases = [
+        // An empty list.
+        (vec![], inbound("ACCEPT", "80", on)),
+        // The same action as everything there.
+        (
+            vec![accept.clone(), inbound("ACCEPT", "23", on)],
+            inbound("ACCEPT", "80", on),
+        ),
+        (
+            vec![group.clone()],
+            json!({"type": "group", "action": "web", "iface": "net0", "enable": "1"}),
+        ),
+        // The other direction.
+        (vec![outbound], inbound("ACCEPT", "80", on)),
+        // A new rule that is disabled, said or left out.
+        (vec![accept.clone()], inbound("DROP", "80", Some("0"))),
+        (vec![accept.clone()], inbound("DROP", "80", None)),
+        // An existing rule that is disabled.
+        (vec![inbound("ACCEPT", "22", Some("0"))], drop.clone()),
+        // Nothing new.
+        (vec![accept.clone(), drop.clone()], drop.clone()),
+    ];
+    for (existing, new) in cases {
+        let (planned, applied) = warnings_for(&existing, std::slice::from_ref(&new)).await;
+
+        assert_eq!((planned, applied), (vec![], vec![]), "{existing:?} {new}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_changed_in_the_same_run_counts_as_it_will_be() {
+    let mut existing = web_rule("80");
+    existing["action"] = "DROP".into();
+
+    // The DROP becomes an ACCEPT before the new ACCEPT lands above it.
+    let new = [web_rule("80"), inbound("ACCEPT", "22", Some("1"))];
+    let (planned, applied) = warnings_for(&[existing], &new).await;
+
+    assert_eq!((planned, applied), (vec![], vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_rule_created_before_the_rules_above_it_is_warned_about() {
+    let on = Some("1");
+    let group = json!({"type": "group", "action": "web", "enable": "1"});
+    for above in [inbound("ACCEPT", "22", on), group] {
+        for blocker in ["DROP", "REJECT"] {
+            let new = [
+                above.clone(),
+                inbound("ACCEPT", "80", on),
+                inbound(blocker, "1:65535", on),
+                inbound("DROP", "23", on),
+            ];
+
+            let (planned, applied) = warnings_for(&[], &new).await;
+
+            assert_eq!(planned.len(), 1, "{planned:?}");
+            assert!(
+                planned[0].contains("would be created before"),
+                "{planned:?}"
+            );
+            assert_eq!(applied.len(), 1, "{applied:?}");
+            assert!(applied[0].contains("is created before"), "{applied:?}");
+            assert!(applied[0].contains("disable the firewall"), "{applied:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_rule_that_opens_no_gap_is_not_warned_about() {
+    let on = Some("1");
+    let accept = inbound("ACCEPT", "22", on);
+    let drop = inbound("DROP", "80", on);
+    let cases = [
+        // The blocking rule belongs above, so it is created last.
+        [drop.clone(), accept.clone()],
+        // It blocks the other direction.
+        [
+            accept.clone(),
+            json!({"type": "out", "action": "DROP", "enable": "1"}),
+        ],
+        // One of the two is disabled.
+        [accept.clone(), inbound("DROP", "80", None)],
+        [inbound("ACCEPT", "22", None), drop.clone()],
+    ];
+    for new in cases {
+        let (planned, applied) = warnings_for(&[], &new).await;
+
+        assert_eq!((planned, applied), (vec![], vec![]), "{new:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_rule_list_is_warned_about_once_per_cause() {
+    let cluster = Cluster::start().await;
+    for list in ["cluster/firewall/rules", "nodes/pve1/firewall/rules"] {
+        cluster.seed_rules(list, json!([inbound("ACCEPT", "443", Some("1"))]));
+    }
+    let docs: Vec<String> = [("cluster", None), ("node", Some("pve1"))]
+        .iter()
+        .flat_map(|(scope, target)| {
+            [
+                inbound("ACCEPT", "22", Some("1")),
+                inbound("DROP", "80", Some("1")),
+            ]
+            .map(|config| {
+                let mut doc = json!({"kind": "firewall-rule", "scope": scope, "config": config});
+                if let Some(target) = target {
+                    doc["target"] = (*target).into();
+                }
+                format!("{doc}\n")
+            })
+        })
+        .collect();
+    let file = cluster.file("two.yaml", &docs.join("---\n"));
+
+    let warned = warnings(&cluster, &file, true);
+
+    assert_eq!(warned.len(), 4, "{warned:?}");
+    for list in ["cluster firewall: ", "firewall of node pve1: "] {
+        assert_eq!(warned.iter().filter(|w| w.starts_with(list)).count(), 2);
+    }
+
+    let (_, stderr) = cluster.ok_with_stderr(&["-o", "text", "apply", "-f", &file]);
+    assert_eq!(stderr.matches("warning: ").count(), 4, "{stderr}");
+}

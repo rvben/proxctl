@@ -170,6 +170,11 @@ impl Cluster {
 
     /// Run a command that must succeed and return what it printed.
     pub fn ok(&self, args: &[&str]) -> String {
+        self.ok_with_stderr(args).0
+    }
+
+    /// Like `ok`, also returning what went to stderr.
+    pub fn ok_with_stderr(&self, args: &[&str]) -> (String, String) {
         let output = self.run(args);
         assert!(
             output.status.success(),
@@ -178,7 +183,10 @@ impl Cluster {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).expect("utf-8 output")
+        (
+            String::from_utf8(output.stdout).expect("utf-8 output"),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
     }
 }
 
