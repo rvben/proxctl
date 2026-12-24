@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.13](https://github.com/rvben/proxctl/compare/v0.2.12...v0.2.13) - 2026-12-24
+
+### Fixed
+
+- warn when the order of applied firewall rules can change outcomes ([6a4748c](https://github.com/rvben/proxctl/commit/6a4748c6c320a5f451f66ac2a3a80e1f9322d092))
+- do not add a firewall rule again for leaving enable out ([722b307](https://github.com/rvben/proxctl/commit/722b307fd63272de8141fa9e66aab71d9e318ba0))
+- keep the rule order when applying new firewall rules ([cce4c81](https://github.com/rvben/proxctl/commit/cce4c816a22a76262c266be143bef58ca84e080e))
+- restore every firewall rule that shares a comment ([972d501](https://github.com/rvben/proxctl/commit/972d501e1ac0ee7a692f3c87fa02a89f9f4495d8))
+
 ## [0.2.12](https://github.com/rvben/proxctl/compare/v0.2.11...v0.2.12) - 2026-12-24
 
 ### Fixed
