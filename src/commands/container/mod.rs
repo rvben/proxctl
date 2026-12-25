@@ -195,7 +195,7 @@ pub enum ContainerCommand {
         /// Start at boot
         #[arg(long)]
         onboot: Option<bool>,
-        /// DNS nameserver(s) (e.g. "10.10.30.225 1.1.1.1")
+        /// DNS nameserver(s) (e.g. "203.0.113.225 1.1.1.1")
         #[arg(long)]
         nameserver: Option<String>,
     },

@@ -137,7 +137,7 @@ proxctl apply -f current.yaml --dry-run  # should show "noop" for all
 
 ```toml
 [default]
-host = "https://192.168.1.1:8006"
+host = "https://192.0.2.1:8006"
 token = "root@pam!proxctl=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 insecure = true
 

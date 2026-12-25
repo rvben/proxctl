@@ -265,7 +265,7 @@ scope: cluster
 config:
   action: ACCEPT
   type: in
-  source: 10.0.0.0/24
+  source: 198.51.100.0/24
   comment: "Allow internal"
 "#;
         let manifests = parse_yaml(yaml, "test.yaml").unwrap();

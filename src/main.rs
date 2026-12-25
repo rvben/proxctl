@@ -600,7 +600,7 @@ async fn run_config_init() -> Result<(), Error> {
         .as_ref()
         .and_then(|t| resolve_profile_value(t, &profile, "host"));
     let host_prompt: String = Input::new()
-        .with_prompt("Proxmox host (e.g. 192.168.1.1:8006)")
+        .with_prompt("Proxmox host (e.g. 192.0.2.1:8006)")
         .with_initial_text(existing_host.unwrap_or_default())
         .interact_text()
         .map_err(|e| Error::Other(format!("input error: {e}")))?;
