@@ -110,7 +110,7 @@ jobs:
           uv venv "${RUNNER_TEMP}/build-venv"
           VENV_BIN="${RUNNER_TEMP}/build-venv/bin"
           [ -d "$VENV_BIN" ] || VENV_BIN="${RUNNER_TEMP}/build-venv/Scripts"
-          uv pip install --python "${RUNNER_TEMP}/build-venv" maturin ziglang
+          uv pip install --python "${RUNNER_TEMP}/build-venv" maturin==1.14.1 ziglang==0.17.1
           echo "$VENV_BIN" >> "$GITHUB_PATH"
 
       - name: Install cargo-zigbuild and zig (arm64 linux)
@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" cargo-zigbuild ziglang
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" cargo-zigbuild==0.24.1 ziglang==0.17.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build wheel (arm64 linux via maturin-action)
@@ -128,6 +128,7 @@ jobs:
           target: aarch64-unknown-linux-gnu
           args: --release --out dist
           manylinux: manylinux_2_28
+          maturin-version: v1.14.1
 
       - name: Build wheel
         if: matrix.target != 'aarch64-unknown-linux-gnu'
@@ -225,7 +226,7 @@ jobs:
         shell: bash
         run: |
           uv venv "${RUNNER_TEMP}/build-venv"
-          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin
+          uv pip install --python "${RUNNER_TEMP}/build-venv/bin/python" maturin==1.14.1
           echo "${RUNNER_TEMP}/build-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build sdist
@@ -287,7 +288,7 @@ jobs:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          uv tool run twine upload artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
+          uv tool run --from twine==7.0.0 twine upload artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
 
       - name: Test PyPI upload (dry run)
         if: ${{ inputs.dry_run == true && inputs.skip_pypi != true }}
@@ -295,7 +296,7 @@ jobs:
           echo "DRY RUN: Would upload to PyPI:"
           find artifacts/wheel-* -name "*.whl" -type f | sort
           find artifacts/sdist -name "*.tar.gz" -type f | sort
-          uv tool run twine check artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
+          uv tool run --from twine==7.0.0 twine check artifacts/wheel-*/*.whl artifacts/sdist/*.tar.gz
 
       - name: Skip PyPI publishing
         if: ${{ inputs.skip_pypi == true }}
